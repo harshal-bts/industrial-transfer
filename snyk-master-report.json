@@ -1,0 +1,5 @@
+{
+  "ok": false,
+  "error": "Failed to get dependencies for all 1 potential projects.\n\nC:\\Users\\LENOVO\\OneDrive - BizTranSights Solutions, LLP\\Industrial-Data-Transfer\\secure_transfer_kit_v1.2\\requirements.txt:\nMissing required packages",
+  "path": "C:\\Users\\LENOVO\\OneDrive - BizTranSights Solutions, LLP\\Industrial-Data-Transfer"
+}

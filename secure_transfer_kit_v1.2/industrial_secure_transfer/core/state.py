@@ -262,56 +262,71 @@ class AppendOnlyJournal:
         payload: Dict[str, Any],
     ) -> JournalRecord:
         """
-        Appends a new immutable hash-chained record using create-only file operations ('xb').
+        Appends a new immutable hash-chained record using atomic create-only file operations ('xb').
+        Synchronizes with on-disk segments before appending so concurrent instances sharing
+        `state_journal_dir` never fork the hash chain (ISS-003, AUD-01).
         Ensures no secret keys exist in `payload` (AUD-01).
         """
+        from industrial_secure_transfer.core.safety import FileCollisionError
+
         for k in payload:
             if k.lower() in FORBIDDEN_AUDIT_SECRET_KEYS:
                 raise ValueError(f"AUD-01 Violation: Refusing to log sensitive key '{k}' in journal.")
 
-        seq = len(self._records) + 1
-        prev_hash = self._records[-1].record_hash if self._records else self.GENESIS_HASH
-        ts = utc_now_iso()
+        for _retry in range(16):
+            self._load_and_verify_existing()
+            seq = len(self._records) + 1
+            prev_hash = self._records[-1].record_hash if self._records else self.GENESIS_HASH
+            ts = utc_now_iso()
 
-        body = {
-            "attempt_id": attempt_id,
-            "machine_id": self._machine_id,
-            "operator": operator,
-            "payload": payload,
-            "prev_record_hash": prev_hash,
-            "record_type": record_type,
-            "seq": seq,
-            "timestamp_utc": ts,
-            "transfer_id": transfer_id,
-        }
-        rec_hash = sha256_hex(canonical_json_bytes(body))
-        full_doc = dict(body)
-        full_doc["record_hash"] = rec_hash
+            body = {
+                "attempt_id": attempt_id,
+                "machine_id": self._machine_id,
+                "operator": operator,
+                "payload": payload,
+                "prev_record_hash": prev_hash,
+                "record_type": record_type,
+                "seq": seq,
+                "timestamp_utc": ts,
+                "transfer_id": transfer_id,
+            }
+            rec_hash = sha256_hex(canonical_json_bytes(body))
+            full_doc = dict(body)
+            full_doc["record_hash"] = rec_hash
 
-        seg_id = generate_immutable_attempt_id("SEG")
-        filename = f"SEG-{seq:08d}-{seg_id}.json"
-        create_only_write_bytes(
-            self._root,
-            filename,
-            canonical_json_bytes(full_doc),
-            create_parents=False,
-            fsync=True,
-        )
+            # Deterministic sequence filename so OS-level exclusive create ('xb')
+            # atomically rejects duplicate sequence numbers across processes.
+            filename = f"SEG-{seq:08d}.json"
+            if any(p.name.startswith(f"SEG-{seq:08d}") for p in self._root.iterdir() if p.is_file()):
+                continue
 
-        record = JournalRecord(
-            seq=seq,
-            record_type=record_type,
-            timestamp_utc=ts,
-            transfer_id=transfer_id,
-            attempt_id=attempt_id,
-            operator=operator,
-            machine_id=self._machine_id,
-            payload=payload,
-            prev_record_hash=prev_hash,
-            record_hash=rec_hash,
-        )
-        self._records.append(record)
-        return record
+            try:
+                create_only_write_bytes(
+                    self._root,
+                    filename,
+                    canonical_json_bytes(full_doc),
+                    create_parents=False,
+                    fsync=True,
+                )
+            except FileCollisionError:
+                continue
+
+            record = JournalRecord(
+                seq=seq,
+                record_type=record_type,
+                timestamp_utc=ts,
+                transfer_id=transfer_id,
+                attempt_id=attempt_id,
+                operator=operator,
+                machine_id=self._machine_id,
+                payload=payload,
+                prev_record_hash=prev_hash,
+                record_hash=rec_hash,
+            )
+            self._records.append(record)
+            return record
+
+        raise JournalIntegrityError("Failed to acquire next journal sequence slot after 16 retries.")
 
     def record_chunk_checkpoint(self, checkpoint: ChunkCheckpoint) -> JournalRecord:
         """Persists a durable chunk checkpoint ONLY after destination read-back verification."""
@@ -430,6 +445,10 @@ class AppendOnlyJournal:
             elif rec.record_type == "CHUNK_CHECKPOINT":
                 entry["verified_chunks"] += 1
                 entry["verified_bytes"] += int(rec.payload.get("plain_size", 0))
+            elif rec.record_type == "AUDIT_EVENT":
+                if rec.payload.get("status") == "ACKNOWLEDGED":
+                    entry["current_state"] = "ACKNOWLEDGED"
+                    entry["receipt_status"] = "ACKNOWLEDGED"
 
         result = []
         for t_id, info in transfers.items():
@@ -437,6 +456,25 @@ class AppendOnlyJournal:
             info_copy["attempts"] = sorted(info["attempts"])
             result.append(info_copy)
         return result
+
+    def get_unresolved_usb_exports(self) -> List[str]:
+        """
+        Returns a list of `transfer_id`s in the local journal that reached `EXPORTED_TO_USB`
+        but have not yet been acknowledged via a verified server `COMMITTED` receipt (ISS-012, USB-01).
+        """
+        self._load_and_verify_existing()
+        exported_usb: Set[str] = set()
+        acknowledged: Set[str] = set()
+        for rec in self._records:
+            if rec.record_type == "STATE_TRANSITION":
+                to_st = rec.payload.get("to_state")
+                if to_st == TransferState.EXPORTED_TO_USB.value:
+                    exported_usb.add(rec.transfer_id)
+                elif to_st in (TransferState.COMMITTED.value, TransferState.ACKNOWLEDGED.value, TransferState.USB_CLEANED.value):
+                    acknowledged.add(rec.transfer_id)
+            elif rec.record_type == "AUDIT_EVENT" and rec.payload.get("status") == "ACKNOWLEDGED":
+                acknowledged.add(rec.transfer_id)
+        return sorted(exported_usb - acknowledged)
 
 
 class TransferStateMachine:

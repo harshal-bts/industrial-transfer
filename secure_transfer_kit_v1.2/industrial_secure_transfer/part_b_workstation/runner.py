@@ -172,13 +172,20 @@ class PartBWorkstationRunner:
             t_id, a_id = pending[0]
             try:
                 manifest, _ = self._usb_tx.read_and_validate_usb_package(transfer_id=t_id, attempt_id=a_id)
+                chunks_list = manifest.get("chunks", [])
                 items.append(
                     PreflightCheckItem(
                         "SIG",
                         "Signed package inventory",
                         PreflightItemStatus.PASSED,
                         True,
-                        f"{t_id} ({len(manifest.get('chunks', []))} chunks) • Ed25519 valid",
+                        f"{t_id} ({len(chunks_list)} chunks) • Ed25519 valid",
+                        meta={
+                            "transfer_id": t_id,
+                            "attempt_id": a_id,
+                            "total_chunks": len(chunks_list),
+                            "total_bytes": sum(int(c.get("cipherSize", 0)) for c in chunks_list),
+                        },
                     )
                 )
             except Exception as exc:
@@ -511,7 +518,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             session_id,
             transfer_id=t_id,
             attempt_id=a_id,
-            run_cleanup_after_receipt=True,
+            run_cleanup_after_receipt=False,
             progress_callback=ctrl.post_progress_snapshot,
         )
 

@@ -109,6 +109,7 @@ def discover_and_freeze_dataset(
     stability_window_seconds: float = 5.0,
     acknowledged_hashes: Optional[Dict[str, str]] = None,
     date_range_bounds: Optional[Tuple[date, date]] = None,
+    include_only_relative_paths: Optional[Set[str]] = None,
     clock: Callable[[], float] = time.time,
 ) -> FrozenDatasetInventory:
     """
@@ -141,68 +142,81 @@ def discover_and_freeze_dataset(
     # Candidate map: rel_posix -> (abs_path, stat_result)
     candidates: Dict[str, Tuple[Path, os.stat_result]] = {}
 
-    # Walk directory tree deterministically without following symlinks
-    for dirpath, dirnames, filenames in os.walk(root_path, topdown=True, followlinks=False):
-        dirnames.sort()
-        filenames.sort()
-        curr_dir = Path(dirpath)
+    def _evaluate_candidate_file(abs_p: Path, raw_rel: str) -> None:
+        try:
+            validate_relative_path(raw_rel)
+        except PathConfinementError as exc:
+            deferred.append(DeferredFileEntry(raw_rel, f"Invalid path name: {exc}"))
+            return
 
-        # Reject symlinked subdirectories without traversing them
-        safe_subdirs: List[str] = []
-        for dname in dirnames:
-            sub_p = curr_dir / dname
-            rel_sub = sub_p.relative_to(root_path).as_posix()
-            if is_reparse_point_or_symlink(sub_p):
-                deferred.append(DeferredFileEntry(rel_sub, "Symlink or reparse point directory rejected"))
-            else:
-                safe_subdirs.append(dname)
-        dirnames[:] = safe_subdirs
+        if is_reparse_point_or_symlink(abs_p):
+            deferred.append(DeferredFileEntry(raw_rel, "Symlink or reparse point file rejected"))
+            return
 
-        for fname in filenames:
-            if fname == completion_marker_filename:
-                continue
-            abs_p = curr_dir / fname
-            raw_rel = abs_p.relative_to(root_path).as_posix()
+        if has_multiple_hardlinks(abs_p):
+            deferred.append(DeferredFileEntry(raw_rel, "Multiple hardlinks rejected"))
+            return
 
-            # Validate path safety
+        try:
+            st = os.lstat(abs_p)
+        except OSError as exc:
+            deferred.append(DeferredFileEntry(raw_rel, f"Stat error: {exc}"))
+            return
+
+        if mode == "DATE_RANGE" and date_range_bounds is not None:
+            start_d, end_d = date_range_bounds
+            file_date = datetime.fromtimestamp(st.st_mtime_ns / 1e9, tz=timezone.utc).date()
+            if not (start_d <= file_date <= end_d):
+                deferred.append(
+                    DeferredFileEntry(raw_rel, f"File date {file_date.isoformat()} outside range [{start_d}, {end_d}]")
+                )
+                return
+
+        if st.st_mtime_ns > stability_cutoff_ns:
+            deferred.append(
+                DeferredFileEntry(raw_rel, "Active write detected (modified within stability window)")
+            )
+            return
+
+        candidates[raw_rel] = (abs_p, st)
+
+    if include_only_relative_paths is not None:
+        # Selective file mode (ISS-004): directly inspect only the explicitly selected relative paths
+        # instead of running os.walk() across the entire common_parent directory tree.
+        for raw_rel in sorted(include_only_relative_paths):
             try:
                 validate_relative_path(raw_rel)
+                abs_p = validate_confined_path(root_path, raw_rel, must_exist=True)
             except PathConfinementError as exc:
-                deferred.append(DeferredFileEntry(raw_rel, f"Invalid path name: {exc}"))
+                deferred.append(DeferredFileEntry(raw_rel, f"Invalid or unconfined path: {exc}"))
                 continue
-
-            if is_reparse_point_or_symlink(abs_p):
-                deferred.append(DeferredFileEntry(raw_rel, "Symlink or reparse point file rejected"))
+            if abs_p.name == completion_marker_filename:
                 continue
+            _evaluate_candidate_file(abs_p, raw_rel)
+    else:
+        # Walk directory tree deterministically without following symlinks
+        for dirpath, dirnames, filenames in os.walk(root_path, topdown=True, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            curr_dir = Path(dirpath)
 
-            if has_multiple_hardlinks(abs_p):
-                deferred.append(DeferredFileEntry(raw_rel, "Multiple hardlinks rejected"))
-                continue
+            # Reject symlinked subdirectories without traversing them
+            safe_subdirs: List[str] = []
+            for dname in dirnames:
+                sub_p = curr_dir / dname
+                rel_sub = sub_p.relative_to(root_path).as_posix()
+                if is_reparse_point_or_symlink(sub_p):
+                    deferred.append(DeferredFileEntry(rel_sub, "Symlink or reparse point directory rejected"))
+                else:
+                    safe_subdirs.append(dname)
+            dirnames[:] = safe_subdirs
 
-            try:
-                st = os.lstat(abs_p)
-            except OSError as exc:
-                deferred.append(DeferredFileEntry(raw_rel, f"Stat error: {exc}"))
-                continue
-
-            # Date-range filtering if DATE_RANGE mode is active
-            if mode == "DATE_RANGE" and date_range_bounds is not None:
-                start_d, end_d = date_range_bounds
-                file_date = datetime.fromtimestamp(st.st_mtime_ns / 1e9, tz=timezone.utc).date()
-                if not (start_d <= file_date <= end_d):
-                    deferred.append(
-                        DeferredFileEntry(raw_rel, f"File date {file_date.isoformat()} outside range [{start_d}, {end_d}]")
-                    )
+            for fname in filenames:
+                if fname == completion_marker_filename:
                     continue
-
-            # Active-write stability window check
-            if st.st_mtime_ns > stability_cutoff_ns:
-                deferred.append(
-                    DeferredFileEntry(raw_rel, "Active write detected (modified within stability window)")
-                )
-                continue
-
-            candidates[raw_rel] = (abs_p, st)
+                abs_p = curr_dir / fname
+                raw_rel = abs_p.relative_to(root_path).as_posix()
+                _evaluate_candidate_file(abs_p, raw_rel)
 
     # Check case collisions across all discovered candidate paths
     detect_case_collisions(iter(candidates.keys()))

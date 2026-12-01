@@ -234,7 +234,8 @@ class WindowsOSAdapter(BaseOSAdapter):
 
         if access_denied:
             # Standard non-elevated Windows user (DEP-02): Get-SmbConnection requires admin CIM access.
-            # Verify via non-elevated `net use` + Win32 DRIVE_REMOTE that an authenticated UNC session is active.
+            # Verify via non-elevated `net use` + Win32 GetDriveTypeW (DRIVE_REMOTE) that an authenticated
+            # remote UNC session to the pinned server is active (ISS-013).
             if not is_unc:
                 raise AdapterValidationError(f"NET-01 Violation: '{target_share_path}' is not a UNC SMB path.")
             net_proc = subprocess.run(
@@ -246,12 +247,21 @@ class WindowsOSAdapter(BaseOSAdapter):
             )
             unc_prefix = f"\\\\{endpoint.server_name.lower()}"
             has_ok_session = any(
-                unc_prefix in line.lower() and "ok" in line.lower()
+                unc_prefix in line.lower() and ("ok" in line.lower() or "microsoft windows network" in line.lower())
                 for line in (net_proc.stdout or "").splitlines()
             )
-            if not has_ok_session and not target.exists():
+            # Also verify via Win32 GetDriveTypeW on the UNC share root (\\server\share\) that it is DRIVE_REMOTE
+            unc_parts_check = [p for p in raw_str.replace("/", "\\").split("\\") if p]
+            is_win32_remote = False
+            if len(unc_parts_check) >= 2 and sys.platform == "win32":
+                share_root_unc = f"\\\\{unc_parts_check[0]}\\{unc_parts_check[1]}\\"
+                if unc_parts_check[0].lower() == endpoint.server_name.lower():
+                    dtype = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(share_root_unc))
+                    is_win32_remote = (dtype == DRIVE_REMOTE)
+
+            if not (has_ok_session or is_win32_remote):
                 raise AdapterValidationError(
-                    f"No active non-elevated SMB session found for '{endpoint.server_name}'."
+                    f"No active non-elevated remote SMB session verified for server '{endpoint.server_name}'."
                 )
             free_b, _ = self.get_free_space_bytes(target)
             return SMBSessionTelemetry(

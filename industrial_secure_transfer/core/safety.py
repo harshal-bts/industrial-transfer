@@ -46,6 +46,9 @@ WINDOWS_RESERVED_NAMES: Set[str] = {
 
 # File attribute flag on Windows for reparse points / junctions / symlinks
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+# Windows Cloud Files (OneDrive Files On-Demand) reparse tag mask: 0x9000001A .. 0x9000F01A
+IO_REPARSE_TAG_CLOUD_MASK = 0xFFFF0FFF
+IO_REPARSE_TAG_CLOUD_BASE = 0x9000001A
 MAX_SAFE_PATH_LENGTH = 240
 MAX_COMPONENT_LENGTH = 128
 
@@ -86,7 +89,10 @@ def validate_no_ads_or_device_prefix(raw_path: Union[str, Path]) -> str:
 
 def is_reparse_point_or_symlink(path: Path) -> bool:
     """
-    Checks if a path is a symlink, junction, or Windows reparse point without following the link.
+    Checks if a path is a symlink, junction, or dangerous Windows reparse point without following the link.
+    Permits Windows OneDrive Cloud Files sync tags (`IO_REPARSE_TAG_CLOUD_*`) on regular files so
+    user-selected datasets inside OneDrive folders are readable without false-positive rejection,
+    while strictly blocking all symlinks, directory junctions, mount points, and unknown reparse points.
     """
     try:
         if path.is_symlink():
@@ -94,13 +100,19 @@ def is_reparse_point_or_symlink(path: Path) -> bool:
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode):
             return True
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        is_onedrive_cloud_file = (
+            stat.S_ISREG(st.st_mode)
+            and reparse_tag != 0
+            and ((reparse_tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE)
+        )
         # Check Windows file attributes for FILE_ATTRIBUTE_REPARSE_POINT (junctions, mount points, symlinks)
         file_attrs = getattr(st, "st_file_attributes", 0)
-        if file_attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+        if (file_attrs & FILE_ATTRIBUTE_REPARSE_POINT) and not is_onedrive_cloud_file:
             return True
         if sys.platform == "win32":
             attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
-            if attrs != -1 and (attrs & FILE_ATTRIBUTE_REPARSE_POINT):
+            if attrs != -1 and (attrs & FILE_ATTRIBUTE_REPARSE_POINT) and not is_onedrive_cloud_file:
                 return True
     except OSError:
         # If the path exists and lstat failed unexpectedly, fail closed if it appears to exist

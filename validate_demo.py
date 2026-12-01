@@ -70,10 +70,13 @@ def run_validation_demo() -> None:
         server_rsa_priv, server_rsa_pub = generate_rsa_keypair(key_size=3072)
         print("[1/7] Generated Ed25519 provisioning/sender/server signing keys & RSA-3072 OAEP keypair.")
 
-        # 2. Populate realistic industrial dataset
+        # 2. Populate realistic industrial dataset (.ele + CSV + JPG + Shapefile group)
         old_mtime = time.time() - 120.0
         (source_dir / "_DATASET_READY.marker").write_text("READY\n", encoding="utf-8")
         (source_dir / "Measurements").mkdir()
+        f_ele = source_dir / "Measurements" / "turbine_element_mesh.ele"
+        f_ele.write_bytes(b"ELE_V1\n1 10 20 30 1.42\n2 20 40 30 1.55\n" * 80)
+        os.utime(f_ele, (old_mtime, old_mtime))
         f_csv = source_dir / "Measurements" / "turbine_vibration.csv"
         f_csv.write_bytes(b"timestamp,sensor_id,mm_s\n2026-11-24T10:00:00Z,VIB-01,1.42\n" * 40)
         os.utime(f_csv, (old_mtime, old_mtime))

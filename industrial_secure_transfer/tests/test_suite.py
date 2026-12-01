@@ -487,6 +487,13 @@ def test_compression_policy_and_decompression_bomb_limits() -> None:
     assert should_skip_compression("Lidar/scan.laz") is True
     assert should_skip_compression("Archive/bundle.zip") is True
     assert should_skip_compression("Measurements/run.csv") is False
+    assert should_skip_compression("Measurements/sensor_export.ele") is False
+
+    # Highly compressible .ele and CSV payloads use lossless zlib and restore byte-identically
+    ele_data = b"ELE_DATA_V1\n1001 230.1 15.2 48.5\n1002 230.4 15.1 48.6\n" * 50
+    ele_comp, ele_codec = compress_slice_lossless(ele_data, skip_compression=False)
+    assert ele_codec == "zlib"
+    assert decompress_slice_bounded(ele_comp, ele_codec, expected_uncompressed_size=len(ele_data)) == ele_data
 
     # Highly compressible CSV uses zlib
     csv_data = b"timestamp,voltage,current\n2026-11-18T00:00:00Z,230.1,15.2\n" * 20
@@ -1123,6 +1130,31 @@ def test_checkpoint_pause_resume_and_ui_controller_flows(
     assert ui_ctrl.vm.screen == UIScreenId.SCR_16_STOPPED_SAFELY
     assert len(ui_ctrl.open_history_view()) >= 1
     assert ui_ctrl.vm.screen == UIScreenId.SCR_19_HISTORY
+
+    # Verify custom File Explorer folder / selective file binding (.ele + .jpg) on OperatorUIController
+    custom_dir = tmp_path / "UserChosenPhotos"
+    custom_dir.mkdir()
+    p_ele = custom_dir / "sensor_batch_01.ele"
+    p_img1 = custom_dir / "photo_a.jpg"
+    p_img2 = custom_dir / "photo_b.jpg"
+    p_skip = custom_dir / "ignore_me.txt"
+    old_t = time.time() - 60.0
+    for fp in (p_ele, p_img1, p_img2, p_skip):
+        fp.write_bytes(b"DATA-" + fp.name.encode("utf-8"))
+        os.utime(fp, (old_t, old_t))
+
+    ui_ctrl.set_custom_source_files((str(p_ele), str(p_img1), str(p_img2)))
+    assert ui_ctrl.vm.selected_job is not None
+    assert ui_ctrl.vm.selected_job.require_completion_marker is False
+    assert ui_ctrl.vm.selected_job.selected_relative_files == ("photo_a.jpg", "photo_b.jpg", "sensor_batch_01.ele")
+    sel_inv = discover_and_freeze_dataset(
+        ui_ctrl.vm.selected_job.source_root,
+        dataset_id="DS-CUSTOM",
+        require_completion_marker=ui_ctrl.vm.selected_job.require_completion_marker,
+        stability_window_seconds=0.0,
+        include_only_relative_paths=set(ui_ctrl.vm.selected_job.selected_relative_files),
+    )
+    assert [e.relative_path for e in sel_inv.eligible_files] == ["photo_a.jpg", "photo_b.jpg", "sensor_batch_01.ele"]
 
     # Verify all 26 screen render specifications (SCR-01 through SCR-26) match the reference visual layout
     from industrial_secure_transfer.ui.desktop_app import ALL_26_SCREENS_ORDERED

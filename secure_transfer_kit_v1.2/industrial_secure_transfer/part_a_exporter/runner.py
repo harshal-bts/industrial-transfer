@@ -141,6 +141,8 @@ class PartAExporterRunner:
 
         self._pause_requested = False
         self._stop_requested = False
+        self.last_preflight_inventory: Optional[FrozenDatasetInventory] = None
+        self._active_attempt_keys: Dict[Tuple[str, str], Tuple[bytes, bytes]] = {}
 
     @property
     def journal(self) -> AppendOnlyJournal:
@@ -175,17 +177,43 @@ class PartAExporterRunner:
                 acknowledged_hashes=ack_hashes,
                 include_only_relative_paths=set(job.selected_relative_files) if job.selected_relative_files else None,
             )
-            items.append(
-                PreflightCheckItem(
-                    "SRC",
-                    "Dataset / prior status",
-                    PreflightItemStatus.PASSED,
-                    True,
-                    f"{inv.file_count} files ready ({inv.total_bytes} B) • {len(inv.deferred_files)} deferred",
-                )
+            self.last_preflight_inventory = inv
+            total_chunks_est = sum(
+                max(1, (f.size + job.chunk_size_bytes - 1) // job.chunk_size_bytes)
+                for f in inv.eligible_files
             )
+            inv_meta = {
+                "eligible_files": inv.file_count,
+                "deferred_files": len(inv.deferred_files),
+                "skipped_files": len(inv.skipped_unchanged_files),
+                "total_bytes": inv.total_bytes,
+                "total_chunks": total_chunks_est,
+            }
+            if inv.file_count == 0:
+                items.append(
+                    PreflightCheckItem(
+                        "SRC",
+                        "Dataset / prior status",
+                        PreflightItemStatus.FAILED,
+                        True,
+                        f"0 eligible files ready ({len(inv.skipped_unchanged_files)} unchanged, {len(inv.deferred_files)} deferred)",
+                        meta=inv_meta,
+                    )
+                )
+            else:
+                items.append(
+                    PreflightCheckItem(
+                        "SRC",
+                        "Dataset / prior status",
+                        PreflightItemStatus.PASSED,
+                        True,
+                        f"{inv.file_count} files ready ({inv.total_bytes} B) • {len(inv.deferred_files)} deferred",
+                        meta=inv_meta,
+                    )
+                )
             needed_bytes = int(inv.total_bytes * 1.15) + 64 * 1024 * 1024
         except Exception as exc:
+            self.last_preflight_inventory = None
             items.append(PreflightCheckItem("SRC", "Dataset / prior status", PreflightItemStatus.FAILED, True, str(exc)))
             needed_bytes = 64 * 1024 * 1024
 
@@ -224,6 +252,21 @@ class PartAExporterRunner:
                     probe_size_bytes=self._probe_size_bytes,
                     enforce_32_64_mib_probe=self._enforce_32_64_mib_probe,
                 )
+                for ack_tid in rep.prior_receipts_verified:
+                    self._journal.append_record(
+                        "AUDIT_EVENT",
+                        transfer_id=ack_tid,
+                        attempt_id="PREFLIGHT-ACK",
+                        operator="PREFLIGHT",
+                        payload={"event": "PRIOR_USB_RECEIPT_VERIFIED", "status": "ACKNOWLEDGED"},
+                    )
+                if job.require_prior_receipt_for_usb:
+                    unresolved = self._journal.get_unresolved_usb_exports()
+                    if unresolved:
+                        raise SafetyViolationError(
+                            f"Strict single-USB custody gate: Prior USB export '{unresolved[0]}' in local journal "
+                            f"has no verified server COMMITTED receipt on this USB."
+                        )
                 items.append(
                     PreflightCheckItem(
                         "USB_ID",
@@ -303,6 +346,7 @@ class PartAExporterRunner:
         poll_for_smb_receipt: bool = True,
         receipt_timeout_seconds: float = 30.0,
         progress_callback: Optional[Callable[[ETASnapshot, str], None]] = None,
+        meta_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> PartAExportOutcome:
         """
         Executes a full or resumed Part A export job for `job`.
@@ -316,6 +360,13 @@ class PartAExporterRunner:
 
         t_id = transfer_id or generate_immutable_attempt_id("TR")
         att_id = attempt_id or generate_immutable_attempt_id("ATT")
+
+        # ISS-005: Automatically recover saved in-memory DEK/nonce_prefix for paused/stopped attempt
+        if resume_dek is None and (t_id, att_id) in self._active_attempt_keys:
+            resume_dek, resume_nonce_prefix = self._active_attempt_keys[(t_id, att_id)]
+        elif resume_dek is None and self._journal.get_verified_chunks(t_id, att_id):
+            # Cold restart without prior in-memory DEK: allocate fresh attempt_id so all chunks share one DEK
+            att_id = generate_immutable_attempt_id("ATT")
 
         sm = TransferStateMachine(
             self._journal,
@@ -338,6 +389,29 @@ class PartAExporterRunner:
             acknowledged_hashes=ack_hashes,
             include_only_relative_paths=set(job.selected_relative_files) if job.selected_relative_files else None,
         )
+        self.last_preflight_inventory = inventory
+        if inventory.file_count == 0:
+            raise SafetyViolationError(
+                f"DAT-01: No eligible files ready for transfer (0 eligible, "
+                f"{len(inventory.skipped_unchanged_files)} unchanged, {len(inventory.deferred_files)} deferred)."
+            )
+
+        total_chunks_est = sum(
+            max(1, (f.size + job.chunk_size_bytes - 1) // job.chunk_size_bytes)
+            for f in inventory.eligible_files
+        )
+        if meta_callback is not None:
+            meta_callback(
+                {
+                    "transfer_id": t_id,
+                    "attempt_id": att_id,
+                    "eligible_files": inventory.file_count,
+                    "deferred_files": len(inventory.deferred_files),
+                    "skipped_files": len(inventory.skipped_unchanged_files),
+                    "total_bytes": inventory.total_bytes,
+                    "total_chunks": total_chunks_est,
+                }
+            )
 
         self._journal.append_record(
             "AUDIT_EVENT",
@@ -388,6 +462,13 @@ class PartAExporterRunner:
                     operator=session.username,
                     payload={"event": "PRIOR_USB_RECEIPT_VERIFIED", "status": "ACKNOWLEDGED"},
                 )
+            if job.require_prior_receipt_for_usb:
+                unresolved = self._journal.get_unresolved_usb_exports()
+                if unresolved:
+                    raise SafetyViolationError(
+                        f"Strict single-USB custody gate (USB-01/USB-04): Prior USB transfer '{unresolved[0]}' "
+                        f"in local journal has not been acknowledged with a signed server COMMITTED receipt."
+                    )
         else:
             raise SafetyViolationError(f"Unsupported transfer method: {method}")
 
@@ -445,6 +526,7 @@ class PartAExporterRunner:
             dek=resume_dek,
             nonce_prefix=resume_nonce_prefix,
         )
+        self._active_attempt_keys[(t_id, att_id)] = (packager.dek, packager.nonce_prefix)
 
         verified_chunks_count = len(skip_indices)
         verified_uncompressed_bytes = already_verified_bytes
@@ -544,6 +626,7 @@ class PartAExporterRunner:
 
         # 5. Build and publish signed outer manifest LAST
         signed_manifest = packager.build_signed_outer_manifest()
+        self._active_attempt_keys.pop((t_id, att_id), None)
 
         if method == "USB" and usb_tx is not None:
             _, manifest_sha = usb_tx.publish_final_manifest_on_usb(
@@ -575,6 +658,8 @@ class PartAExporterRunner:
             attempt_id=att_id,
             signed_outer_manifest=signed_manifest,
         )
+        if progress_callback is not None:
+            progress_callback(eta_calc.snapshot(stage_completed=True), "AWAITING_COMMIT")
 
         receipt: Optional[VerifiedServerReceipt] = None
         if poll_for_smb_receipt:
@@ -694,6 +779,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             transfer_id=t_id,
             attempt_id=att_id,
             progress_callback=ctrl.post_progress_snapshot,
+            meta_callback=lambda m: ctrl.post_worker_event("JOB_META", m),
         )
 
     controller = OperatorUIController(
@@ -704,6 +790,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         transfer_worker_fn=_worker_fn,
         pause_fn=runner.request_pause,
         stop_fn=runner.request_stop_safely,
+        ack_receipt_fn=runner.acknowledge_returned_usb_receipts,
         allow_manual_source_browse=True,
     )
     app = IndustrialTransferDesktopApp(controller)

@@ -79,6 +79,7 @@ class JobConfig:
     stability_window_seconds: float = 5.0
     chunk_size_bytes: int = 32 * 1024 * 1024  # 32 MiB default
     require_prior_receipt_for_usb: bool = True
+    selected_relative_files: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,7 @@ class MachineConfig:
     quarantine_dir: Optional[str] = None
     committed_repository_dir: Optional[str] = None
     max_decompressed_package_bytes: int = 32 * 1024 * 1024 * 1024  # 32 GiB
-    max_compression_ratio: float = 100.0
+    max_compression_ratio: float = 1200.0
 
 
 def _check_no_forbidden_keys_recursive(obj: Any) -> None:
@@ -261,7 +262,7 @@ def validate_and_parse_config(
         quarantine_dir=raw_dict.get("quarantine_dir"),
         committed_repository_dir=raw_dict.get("committed_repository_dir"),
         max_decompressed_package_bytes=int(raw_dict.get("max_decompressed_package_bytes", 32 * 1024 * 1024 * 1024)),
-        max_compression_ratio=float(raw_dict.get("max_compression_ratio", 100.0)),
+        max_compression_ratio=float(raw_dict.get("max_compression_ratio", 1200.0)),
     )
 
 

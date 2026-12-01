@@ -209,6 +209,14 @@ class StreamingPackager:
         self._inner_files_meta: List[Dict[str, Any]] = []
         self._finished_streaming = False
 
+    @property
+    def dek(self) -> bytes:
+        return self._dek
+
+    @property
+    def nonce_prefix(self) -> bytes:
+        return self._nonce_gen.prefix
+
     def stream_encrypted_chunks(
         self,
         *,

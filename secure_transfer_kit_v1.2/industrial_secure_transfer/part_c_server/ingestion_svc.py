@@ -342,19 +342,19 @@ class IngestionServerService:
             if missing_files:
                 raise IngestionError(f"Missing expected chunk files in incoming directory: {sorted(missing_files)}")
 
-            # Verify ciphertext size and SHA-256 of every chunk before decryption
-            chunk_blobs: Dict[int, bytes] = {}
+            # Verify ciphertext size and SHA-256 of every chunk via bounded streaming (PERF-01, ISS-015)
+            chunk_files_by_index: Dict[int, str] = {}
             for cid, ch_meta in expected_chunks_map.items():
                 c_idx = int(ch_meta["chunkIndex"])
                 exp_sz = int(ch_meta["cipherSize"])
                 exp_sha = str(ch_meta["cipherSHA256"])
                 with safe_readonly_open(self._incoming_root, rel_attempt_dir / cid) as cfh:
-                    blob = cfh.read()
-                if len(blob) != exp_sz or sha256_hex(blob) != exp_sha:
+                    act_sha, act_sz = sha256_stream(cfh)
+                if act_sz != exp_sz or act_sha != exp_sha:
                     raise IntegrityVerificationError(
                         f"Incoming chunk '{cid}' failed ciphertext hash or size verification."
                     )
-                chunk_blobs[c_idx] = blob
+                chunk_files_by_index[c_idx] = cid
 
             # 3. Unwrap per-transfer DEK with server RSA-OAEP-SHA256 private key and decrypt inner manifest
             dek = unwrap_dek_rsa_oaep(str(outer_manifest["wrappedKey"]), self._rsa_priv_key)
@@ -417,7 +417,7 @@ class IngestionServerService:
                         uncomp_sz = int(sl["uncompressedSize"])
                         exp_slice_sha = str(sl["plainSHA256"])
 
-                        if c_idx not in chunk_blobs:
+                        if c_idx not in chunk_files_by_index:
                             raise IngestionError(f"Inner manifest references missing chunk index {c_idx}.")
 
                         cumulative_decompressed_bytes += uncomp_sz
@@ -436,7 +436,9 @@ class IngestionServerService:
                             plain_size=plain_sz,
                             uncompressed_size=uncomp_sz,
                         )
-                        decrypted_payload = decrypt_chunk_aes_gcm(dek, chunk_blobs[c_idx], aad)
+                        with safe_readonly_open(self._incoming_root, rel_attempt_dir / chunk_files_by_index[c_idx]) as cfh:
+                            cipher_blob = cfh.read()
+                        decrypted_payload = decrypt_chunk_aes_gcm(dek, cipher_blob, aad)
                         if len(decrypted_payload) != plain_sz:
                             raise IntegrityVerificationError(f"Decrypted payload size mismatch on chunk {c_idx}.")
 
@@ -479,9 +481,16 @@ class IngestionServerService:
             commit_dir = ensure_confined_directory_tree(self._repository_root, commit_base_rel)
 
             for rel_p, exp_f_size, exp_f_sha in reconstructed_files:
+                import os as _os
                 with safe_readonly_open(quarantine_attempt_dir, rel_p) as q_src:
-                    data_bytes = q_src.read()
-                create_only_write_bytes(commit_dir, rel_p, data_bytes, create_parents=True, fsync=True)
+                    with create_only_open(commit_dir, rel_p, create_parents=True) as c_dst:
+                        while True:
+                            buf = q_src.read(4 * 1024 * 1024)
+                            if not buf:
+                                break
+                            c_dst.write(buf)
+                        c_dst.flush()
+                        _os.fsync(c_dst.fileno())
 
                 # Read-back verification of committed file in final repository
                 with safe_readonly_open(commit_dir, rel_p) as c_ver:

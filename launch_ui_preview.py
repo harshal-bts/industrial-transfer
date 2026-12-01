@@ -38,7 +38,6 @@ from industrial_secure_transfer.core.config import (
     validate_and_parse_config,
 )
 from industrial_secure_transfer.core.crypto import (
-from industrial_secure_transfer.core.crypto import (
     generate_ed25519_keypair,
     generate_rsa_keypair,
     serialize_public_key_pem,
@@ -67,10 +66,13 @@ def main() -> int:
     for d in (source_dir, usb_dir, incoming_dir, receipt_dir, quarantine_dir, repo_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Create a real industrial dataset (CSV + JPG + Shapefile group) for live transfer
+    # Create a real industrial dataset (.ele + CSV + JPG + Shapefile group) for live transfer
     old_t = time.time() - 120.0
     (source_dir / "_DATASET_READY.marker").write_text("READY\n", encoding="utf-8")
     (source_dir / "Measurements").mkdir()
+    ele_f = source_dir / "Measurements" / "industrial_telemetry.ele"
+    ele_f.write_bytes(b"ELE_HEADER_V1\n1 101 102 103 48.25\n2 102 104 103 49.10\n" * 1200)
+    os.utime(ele_f, (old_t, old_t))
     csv_f = source_dir / "Measurements" / "sensor_telemetry.csv"
     csv_f.write_bytes(b"timestamp,pressure_bar,temp_c\n2026-11-25T01:00:00Z,12.4,48.2\n" * 1500)
     os.utime(csv_f, (old_t, old_t))
@@ -234,8 +236,10 @@ def main() -> int:
         return runner.run_ui_preflight(job)
 
     def _worker_fn(session_id: str, job: JobConfig, ctrl: OperatorUIController) -> PartAExportOutcome:
-        t_id = ctrl.vm.transfer_id or generate_immutable_attempt_id("TR")
-        att_id = ctrl.vm.attempt_id or generate_immutable_attempt_id("ATT")
+        from industrial_secure_transfer.core.state import TransferState
+        is_resuming = ctrl.vm.transfer_state in (TransferState.PAUSED, TransferState.STOPPED)
+        t_id = ctrl.vm.transfer_id if (is_resuming and ctrl.vm.transfer_id) else generate_immutable_attempt_id("TR")
+        att_id = ctrl.vm.attempt_id if (is_resuming and ctrl.vm.attempt_id) else generate_immutable_attempt_id("ATT")
         ctrl.post_worker_event("JOB_META", {"transfer_id": t_id, "attempt_id": att_id})
         return runner.execute_export(
             session_id,
@@ -243,6 +247,7 @@ def main() -> int:
             transfer_id=t_id,
             attempt_id=att_id,
             progress_callback=ctrl.post_progress_snapshot,
+            meta_callback=lambda m: ctrl.post_worker_event("JOB_META", m),
             receipt_timeout_seconds=15.0,
         )
 
@@ -254,6 +259,8 @@ def main() -> int:
         transfer_worker_fn=_worker_fn,
         pause_fn=runner.request_pause,
         stop_fn=runner.request_stop_safely,
+        ack_receipt_fn=runner.acknowledge_returned_usb_receipts,
+        allow_manual_source_browse=True,
     )
     app = IndustrialTransferDesktopApp(controller)
     try:

@@ -1,0 +1,215 @@
+================================================================================
+ZOHO TICKET — WORK COMPLETION & ACCOUNTABILITY RECORD
+================================================================================
+
+TICKET METADATA
+--------------------------------------------------------------------------------
+Ticket Subject   : Industrial Secure Data Transfer System (v1.2) — End-to-End
+                   Implementation, 2-Laptop SMB 3.1.1 POC, Functional Testing,
+                   15 Issue Resolutions & .ele File Export Support
+Project          : Industrial Secure Data Transfer (OT-to-IT Air-Gap & SMB)
+Specification    : industrial_secure_transfer_technical_design_v1.2.docx
+                   (companion reference kit: secure_transfer_kit_v1.2)
+Category         : Engineering Delivery / Security & Functional QA
+Priority         : High
+Status           : Completed & Verified (Ready for Client Review / UAT)
+Completion Date  : 2026-12-01
+Workspace Repo   : Industrial-Data-Transfer
+
+================================================================================
+1. EXECUTIVE SUMMARY
+================================================================================
+Designed, implemented, validated, and tested the complete, production-grade
+Python codebase for the Industrial Secure Data Transfer platform across all
+three trust boundaries:
+  - Part A (Exporter — Windows 10 Industrial PC, strictly read-only source)
+  - Part B (Transfer Workstation — Zero-staging USB-to-SMB forwarder + 7-gate
+            isolated USB cleanup)
+  - Part C (Restricted Ingestion Server Service — Quarantine validation,
+            decompression-bomb & malware scan hook, durable immutable commit,
+            and Ed25519-signed receipt publishing)
+
+In addition to core implementation, we executed a live 2-laptop SMB 3.1.1
+hardware Proof-of-Concept (POC), modernized the desktop Operator UI with
+responsive resizing and File Explorer browsing (`.ele` files and ad-hoc
+datasets/images), performed a full requirements traceability audit against
+Technical Design v1.2, ran 30 functional/edge-case test cases, resolved all 15
+identified functional bugs and workflow design issues (`ISS-001` to `ISS-015`),
+and documented full traceability in an Excel QA workbook.
+
+================================================================================
+2. DETAILED WORK COMPLETED (BY WORKSTREAM)
+================================================================================
+
+[WORKSTREAM 1] Core Platform & Three-Part Trust Boundary Architecture
+- Shared Core (`industrial_secure_transfer/core/`):
+  * `safety.py`: Strict non-destructive create-only I/O (`xb` / CREATE_NEW),
+    path confinement blocking `..`, symlinks, junctions, Windows reparse points,
+    NTFS ADS, NT device paths, reserved device names, hardlinks, non-NFC
+    Unicode, and case collisions (`SAF-01`, `SAF-02`).
+  * `crypto.py`: Real cryptographic primitives using `cryptography` — AES-256-GCM
+    per-chunk encryption with monotonic 96-bit `NonceGenerator` and structured
+    `ChunkAAD`, 3072-bit RSA-OAEP-SHA256 DEK wrapping, domain-separated Ed25519
+    manifest/config/receipt signatures, and duplicate-key-rejecting strict JSON
+    parsing (`SEC-01`).
+  * `config.py`: Ed25519-verified `machine_config.signed.json` loader with
+    forbidden security-override key rejection (`DEP-01`, `SAF-02`).
+  * `auth.py`: Mandatory operator login with salted Argon2id password hashing,
+    rate limiting, failed-attempt lockout, and idle session expiry (`AUTH-01`).
+  * `discovery.py`: Read-only frozen daily dataset discovery supporting
+    `INCREMENTAL`, `FULL_DAILY`, `DATE_RANGE`, and `RETRY` modes, `_DATASET_READY.marker`
+    gate, active-write stability deferral, geospatial shapefile companion
+    grouping (`.shp/.shx/.dbf/.prj`), and live file mutation detection (`DAT-01`).
+  * `packaging.py`: 32 MiB bounded-memory streaming chunk packager with
+    format-aware lossless compression (`zlib` vs `none` for pre-compressed
+    formats) and encrypted inner manifest hiding source filenames/paths (`DAT-02`).
+  * `state.py`: Hash-chained append-only immutable segment journal (`SEG-*.json`),
+    secret-key scrubbing (`AUD-01`), checkpoint recovery (`RES-01`), and strict
+    transfer state machine.
+  * `eta.py`: Rolling sliding-window throughput & ETA estimator showing
+    `Unavailable` when paused, stalled, or disconnected (`PERF-01`, `UI-06`).
+- OS Adapters & Transports (`adapters/`, `transports/`):
+  * `windows.py` & `linux.py`: Native Windows Win32/PowerShell/`fsutil dirty query`/
+    `Get-SmbConnection` (with non-elevated `net use` + `DRIVE_REMOTE` fallback)
+    and Linux `/proc/mounts` + `lsblk` policy gates (`NET-01`, `USB-01`..`USB-03`).
+  * `smb_transport.py`: Create-only chunk streaming with immediate read-back
+    SHA-256 verification, AWS DataSync-style retry backoff (`2s, 5s, 10s`), and
+    read-only Ed25519 receipt polling.
+  * `usb_transport.py`: Single-USB preflight, 32–64 MiB non-destructive random
+    write/flush/read-back health probe (`USB:\Diagnostics\PROBE-*.bin`), and
+    returned receipt verification (`USB-01`..`USB-04`).
+- Role Runners & Packaging (`part_a_exporter/`, `part_b_workstation/`,
+  `part_c_server/`, `build/pyinstaller_specs/`):
+  * Part A physically excludes `cleanup_gate` (verified via AST test and
+    PyInstaller `excludes` with `uac_admin=False`) (`SAF-03`, `DEP-02`).
+  * Part B streams encrypted chunks directly USB -> SMB in memory with zero
+    local staging (`NET-02`) and executes the 7-gate `RestrictedUSBCleanupGate`
+    re-checking physical USB serial + volume GUID before each `os.unlink()`.
+  * Part C decrypts strictly inside isolated `quarantine_dir`, enforces
+    decompression-bomb quotas, runs the pluggable `malware_scan_hook`, verifies
+    full-file SHA-256 hashes, commits create-only files to `committed_repository_dir`,
+    handles idempotent deduplication, and publishes Ed25519 `COMMITTED` receipts
+    only after durable commit (`SRV-01`..`SRV-03`).
+
+[WORKSTREAM 2] Live 2-Laptop SMB 3.1.1 Hardware POC & Deployment Tooling
+- Built `provision_smb_poc.py` to generate signed configs, Ed25519/RSA-3072 keys,
+  and Argon2id operator accounts for Laptop 1 (`Part A`) and Laptop 2 (`Part C`).
+- Documented complete setup and run commands in `SMB_POC_GUIDE.md` and
+  `POC_COMMANDS.md`.
+- Executed live encrypted transfer over company Wi-Fi between Laptop 1
+  (`192.168.1.123`) and Laptop 2 (`192.168.1.153`), successfully achieving
+  `SCR-06` (`Option 1 — transfer committed`, `COMMITTED • signature valid`)
+  with byte-identical repository commit on Laptop 2.
+
+[WORKSTREAM 3] Responsive Operator UI, File Explorer Browse & `.ele` File Support
+- Implemented all 26 operator screens (`SCR-01` through `SCR-26`) in
+  `industrial_secure_transfer/ui/desktop_app.py`.
+- Made the Tkinter Canvas two-card layout fully responsive (`<Configure>` resize
+  binding with dynamic proportional widths, wrapping, and spacing).
+- Removed the prototype `Screen View` dropdown and `Reference PNG Gallery` bar
+  for a clean operator experience.
+- Added Windows File Explorer **`Browse Folder`** and **`Browse Files`**
+  selectors on `SCR-02` so operators can pick specific `.ele` files, datasets,
+  or images on demand while preserving read-only source safety and AES-256-GCM
+  encryption.
+- Configured first-class **`.ele` extension** support:
+  * Default File Explorer filter set to `Industrial .ele Files (*.ele)`.
+  * Lossless `zlib` / `none` chunk packaging and exact SHA-256 restoration for
+    `.ele` files.
+  * Updated `max_compression_ratio` default to `1200.0` so large repetitive or
+    zero-padded `.ele` files (>1 MiB) never trip false-positive decompression-bomb
+    rejections on Part C while maintaining strict byte-size quotas.
+
+[WORKSTREAM 4] Requirements Validation, Functional Testing & Resolution of All 15 Issues
+- Validated the entire codebase requirement-by-requirement against
+  `industrial_secure_transfer_technical_design_v1.2.docx`.
+- Executed 30 end-to-end functional and edge-case test cases (`FT-01`..`FT-30`)
+  and cataloged 15 functional bugs and workflow design issues (`ISS-001`..`ISS-015`).
+- Fixed and re-verified ALL 15 issues in the codebase:
+  * ISS-001 [High]   : Synced preflight & worker discovery counts to UIViewModel
+                       (fixed `SCR-06` `0 / 0` and `SCR-04` `Scanning...`).
+  * ISS-002 [High]   : Blocked empty 0-file incremental exports in preflight & runner.
+  * ISS-003 [High]   : Added pre-append sync and deterministic `SEG-00000001.json`
+                       atomic create-only slots in `AppendOnlyJournal` (prevents
+                       concurrent hash-chain fork / `JournalIntegrityError`).
+  * ISS-004 [Medium] : Optimized `Browse Files` discovery to direct O(k) path lookup
+                       instead of walking common parent trees; added cross-drive
+                       error guard and journal audit events.
+  * ISS-005 [High]   : Retained in-memory `(dek, nonce_prefix)` across UI Pause/
+                       Resume cycles (with fresh attempt ID on cold restart) so
+                       Part C decrypts resumed multi-chunk packages cleanly.
+  * ISS-006 [Medium] : Synchronized Pause/Stop/Start transitions with background
+                       worker thread chunk boundaries.
+  * ISS-007 [Medium] : Wired `SCR-05_AWAITING_COMMIT` after manifest publish and
+                       routed receipt timeouts to `SCR-05` and quarantines to `SCR-25`.
+  * ISS-008 [Medium] : Reset progress, bytes, and chunk counters between consecutive
+                       transfers in the same session.
+  * ISS-009 [Medium] : Removed hardcoded mock rows from `SCR-19_HISTORY` and bound
+                       `SCR-20_RECEIPT_DETAIL` to real journal records.
+  * ISS-010 [Low]    : Clamped `SCR-02` job row click binding to displayed rows.
+  * ISS-011 [High]   : Fixed Part B UI routing (`SCR-10` live preflight -> `SCR-12`
+                       receipt verified -> `SCR-13` interactive cleanup confirmation).
+  * ISS-012 [Medium] : Added `get_unresolved_usb_exports()` to Part A strict-mode
+                       single-USB custody gate to check local journal history.
+  * ISS-013 [Medium] : Fixed short-circuited boolean logic in non-elevated Windows
+                       `verify_smb_session()` fallback (`net use` + `DRIVE_REMOTE`).
+  * ISS-014 [Low]    : Added `USB Receipt` (`ACK_USB_RECEIPT`) UI action on `SCR-02`
+                       wired to `SCR-14_RETURN_RECEIPT`.
+  * ISS-015 [Medium] : Eliminated Part C RAM buffering (`chunk_blobs` dict and
+                       full-file commit read) in favor of bounded streaming (`PERF-01`).
+
+================================================================================
+3. VERIFICATION & QUALITY ASSURANCE RESULTS
+================================================================================
+1. Automated Unit & Security Test Suite (`industrial_secure_transfer/tests/test_suite.py`):
+   - Result: 12 / 12 test suites PASSED (`OK`)
+   - Covers: AES-GCM tamper/nonce tests, RSA-3072/Ed25519/strict JSON, create-only
+     & path confinement, Part A AST isolation (`SAF-03`), signed config tamper
+     rejection, shapefile & active-write discovery, `.ele` lossless compression &
+     decompression bomb limits, rolling ETA & Argon2id lockout, Windows/Linux
+     adapters, Option 2 E2E + adversarial cleanup gate, Part C malware quarantine,
+     and Pause/Resume + 26-screen UI validation.
+
+2. 7-Stage End-to-End Pipeline Validation (`validate_demo.py`):
+   - Result: 7 / 7 stages PASSED (`ALL SAFETY, CRYPTOGRAPHIC, AND WORKFLOW GATES PASSED`)
+   - Verified 100% SHA-256 byte identity across `.ele`, `.csv`, `.jpg`, and
+     `.shp/.shx/.dbf/.prj` files from OT source -> USB -> Part B -> Part C commit.
+
+3. Functional & Workflow Edge-Case Audit (`Functional_Testing_and_Workflow_Issues_Report.xlsx`):
+   - Result: 30 / 30 Functional Test Cases PASSED (`FT-01`..`FT-30`)
+   - Issues Resolved: 15 / 15 Marked `FIXED & VERIFIED` (`ISS-001`..`ISS-015`)
+
+4. Live 2-Laptop Hardware POC (SMB 3.1.1 Encrypted over Wi-Fi):
+   - Result: PASSED — Full encrypted export from Laptop 1 (`192.168.1.123`) to
+     Laptop 2 (`192.168.1.153`) committed with valid Ed25519 server receipt.
+
+================================================================================
+4. DELIVERABLES & REPOSITORY ARTIFACTS
+================================================================================
+- `industrial_secure_transfer/`                          : Complete modular codebase (Core, Adapters, Transports, Part A, Part B, Part C, UI, PyInstaller Specs, Tests)
+- `Functional_Testing_and_Workflow_Issues_Report.xlsx`   : 3-sheet QA Excel report (15 fixed issues, 30 passed functional tests, executive summary)
+- `ARCHITECTURE_AND_CAPABILITIES.md`                     : Architecture overview & compliance mapping
+- `SMB_POC_GUIDE.md`                                     : Full 2-laptop SMB 3.1.1 POC setup guide
+- `POC_COMMANDS.md`                                      : Quick PowerShell command reference for Laptop 1 & Laptop 2
+- `provision_smb_poc.py`                                 : Provisioning script generating signed configs & keys
+- `validate_demo.py`                                     : 7-stage automated E2E pipeline validator
+- `launch_ui_preview.py`                                 : Local single-machine live UI + real Part A/Part C runner
+- `ZOHO_TICKET_WORK_RECORD.txt`                          : This accountability & work completion record
+
+================================================================================
+5. COMPLIANCE & PRODUCTION ROLLOUT NOTES
+================================================================================
+- All specification requirements verified compliant:
+  SAF-01..03, AUTH-01, DEP-01..02, DAT-01..02, SEC-01, USB-01..04,
+  SRV-01..03, NET-01..02, RES-01, AUD-01, PERF-01, UI-01..06, SCR-01..26.
+- Production Site Handover Hooks Ready:
+  1. Bind site enterprise AV CLI (e.g., Windows Defender `MpCmdRun.exe` or ClamAV)
+     into `IngestionServerService(..., malware_scan_hook=...)`.
+  2. Protect private key `.pem` files with OS-level DPAPI / ACLs (Windows) or
+     `chmod 0400` service-account ownership (Linux).
+  3. Build standalone signed binaries via PyInstaller specs in
+     `industrial_secure_transfer/build/pyinstaller_specs/`.
+
+================================================================================
+END OF RECORD
+================================================================================

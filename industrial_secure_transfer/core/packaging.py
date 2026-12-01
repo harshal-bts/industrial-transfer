@@ -119,7 +119,7 @@ def decompress_slice_bounded(
     *,
     expected_uncompressed_size: int,
     max_chunk_bytes: int = 64 * 1024 * 1024,
-    max_ratio: float = 100.0,
+    max_ratio: float = 1200.0,
 ) -> bytes:
     """
     Safely decompresses a single decrypted chunk slice enforcing strict maximum output size
@@ -208,6 +208,14 @@ class StreamingPackager:
         self._outer_chunks_meta: List[Dict[str, Any]] = []
         self._inner_files_meta: List[Dict[str, Any]] = []
         self._finished_streaming = False
+
+    @property
+    def dek(self) -> bytes:
+        return self._dek
+
+    @property
+    def nonce_prefix(self) -> bytes:
+        return self._nonce_gen.prefix
 
     def stream_encrypted_chunks(
         self,

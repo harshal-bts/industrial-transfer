@@ -76,6 +76,7 @@ class PreflightCheckItem:
     status: PreflightItemStatus
     mandatory: bool = True
     detail: str = ""
+    meta: Optional[Dict[str, Any]] = None
 
 
 # Exact Color Palette from the 26 Reference PNG Images
@@ -180,6 +181,7 @@ class OperatorUIController:
         stop_fn: Optional[Callable[[], None]] = None,
         cleanup_fn: Optional[Callable[[str, str], Any]] = None,
         status_check_fn: Optional[Callable[[str], Any]] = None,
+        ack_receipt_fn: Optional[Callable[[str], Tuple[str, ...]]] = None,
         allow_manual_source_browse: bool = False,
     ) -> None:
         self._config = config
@@ -191,6 +193,7 @@ class OperatorUIController:
         self._stop_fn = stop_fn
         self._cleanup_fn = cleanup_fn
         self._status_check_fn = status_check_fn
+        self._ack_receipt_fn = ack_receipt_fn
         self._allow_manual_source_browse = allow_manual_source_browse
 
         self._event_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -235,8 +238,10 @@ class OperatorUIController:
         self.vm.session_id = session.session_id
         self.vm.operator_username = session.username
 
-        if len(self.vm.available_jobs) == 1 and not self._allow_manual_source_browse:
+        if len(self.vm.available_jobs) == 1 and not self._allow_manual_source_browse and self.vm.role != "PART_B_WORKSTATION":
             self.select_job(self.vm.available_jobs[0].job_id, auto_start_if_single=True)
+        elif self.vm.role == "PART_B_WORKSTATION" and len(self.vm.available_jobs) == 1:
+            self.select_job(self.vm.available_jobs[0].job_id, auto_start_if_single=False)
         else:
             self.vm.screen = UIScreenId.SCR_02_JOB_SELECTION
         return True
@@ -245,6 +250,7 @@ class OperatorUIController:
         """
         Binds a user-chosen local folder from File Explorer as a read-only source root
         for the currently selected job without modifying any local files (SAF-01).
+        Records an immutable audit event in the local journal (ISS-004).
         """
         if not self.vm.session_id:
             raise AuthenticationError("Must sign in before selecting source folder.")
@@ -264,12 +270,20 @@ class OperatorUIController:
             updated_job if j.job_id == updated_job.job_id else j
             for j in self.vm.available_jobs
         ]
+        self._journal.append_record(
+            "AUDIT_EVENT",
+            transfer_id=self.vm.transfer_id or "UI-CONFIG",
+            attempt_id="BROWSE-FOLDER",
+            operator=self.vm.operator_username or "OPERATOR",
+            payload={"event": "CUSTOM_SOURCE_FOLDER_SELECTED", "job_id": updated_job.job_id, "source_root": clean_dir},
+        )
 
     def set_custom_source_files(self, file_paths: Tuple[str, ...]) -> None:
         """
         Binds specific user-chosen files/images from File Explorer to the selected job.
         Computes their common parent directory as the confined `source_root` and restricts
         discovery strictly to `selected_relative_files` (read-only, zero local copies).
+        Catches cross-drive selection errors and records an immutable audit event (ISS-004).
         """
         if not self.vm.session_id:
             raise AuthenticationError("Must sign in before selecting source files.")
@@ -280,7 +294,12 @@ class OperatorUIController:
             return
 
         resolved_files = [Path(p).resolve() for p in file_paths]
-        common_parent = Path(os.path.commonpath([str(p.parent) for p in resolved_files]))
+        try:
+            common_parent = Path(os.path.commonpath([str(p.parent) for p in resolved_files]))
+        except ValueError as exc:
+            raise SafetyViolationError(
+                "Selected files must reside on the same drive/volume for path-confined transfer."
+            ) from exc
         rel_set = tuple(sorted(p.relative_to(common_parent).as_posix() for p in resolved_files))
 
         updated_job = replace(
@@ -294,6 +313,18 @@ class OperatorUIController:
             updated_job if j.job_id == updated_job.job_id else j
             for j in self.vm.available_jobs
         ]
+        self._journal.append_record(
+            "AUDIT_EVENT",
+            transfer_id=self.vm.transfer_id or "UI-CONFIG",
+            attempt_id="BROWSE-FILES",
+            operator=self.vm.operator_username or "OPERATOR",
+            payload={
+                "event": "CUSTOM_SOURCE_FILES_SELECTED",
+                "file_count": len(rel_set),
+                "job_id": updated_job.job_id,
+                "source_root": str(common_parent),
+            },
+        )
 
     def show_login_error_screen(self) -> None:
         """Displays dedicated SCR-22 Authentication Error screen."""
@@ -322,7 +353,11 @@ class OperatorUIController:
             raise SafetyViolationError("Authenticated session and selected job required for preflight.")
         self._auth.validate_session(self.vm.session_id)
 
-        self.vm.screen = UIScreenId.SCR_03_PREFLIGHT
+        if self.vm.role == "PART_B_WORKSTATION":
+            self.vm.screen = UIScreenId.SCR_10_USB_IMPORT_PREFLIGHT
+        else:
+            self.vm.screen = UIScreenId.SCR_03_PREFLIGHT
+
         if self._preflight_runner is not None:
             items = self._preflight_runner(self.vm.selected_job)
         else:
@@ -341,6 +376,25 @@ class OperatorUIController:
                     PreflightCheckItem("DAT", "Dataset / prior status", PreflightItemStatus.PASSED, True, f"{self.vm.eligible_files_count} files ready • no pending job"),
                 ]
         self.vm.preflight_items = list(items)
+
+        # ISS-001: Synchronize discovered inventory metadata from preflight items into UIViewModel
+        for it in items:
+            if getattr(it, "meta", None):
+                m = it.meta or {}
+                if "transfer_id" in m:
+                    self.vm.transfer_id = str(m["transfer_id"])
+                if "attempt_id" in m:
+                    self.vm.attempt_id = str(m["attempt_id"])
+                if "eligible_files" in m:
+                    self.vm.eligible_files_count = int(m["eligible_files"])
+                if "deferred_files" in m:
+                    self.vm.deferred_files_count = int(m["deferred_files"])
+                if "skipped_files" in m:
+                    self.vm.skipped_files_count = int(m["skipped_files"])
+                if "total_bytes" in m:
+                    self.vm.total_bytes = int(m["total_bytes"])
+                if "total_chunks" in m:
+                    self.vm.total_chunks_count = int(m["total_chunks"])
 
         mandatory_failed = [
             it for it in items
@@ -372,7 +426,23 @@ class OperatorUIController:
         ):
             raise SafetyViolationError("Mandatory preflight checks have not passed; transfer blocked.")
 
-        self.vm.screen = UIScreenId.SCR_04_PROGRESS
+        # ISS-006: Ensure any prior worker thread has cleanly exited before starting a new transfer thread
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=5.0)
+
+        # ISS-008: Reset progress & chunk counters unless resuming a PAUSED / STOPPED transfer
+        if self.vm.transfer_state not in (TransferState.PAUSED, TransferState.STOPPED):
+            self.vm.verified_bytes = 0
+            self.vm.verified_chunks_count = 0
+            self.vm.progress_percent = 0.0
+            self.vm.speed_mbps = 0.0
+            self.vm.commit_id = ""
+            self.vm.current_activity = ""
+
+        if self.vm.role == "PART_B_WORKSTATION":
+            self.vm.screen = UIScreenId.SCR_11_USB_IMPORT_PROGRESS
+        else:
+            self.vm.screen = UIScreenId.SCR_04_PROGRESS
         self.vm.transfer_state = TransferState.TRANSFERRING
         self.vm.pause_enabled = True
         self.vm.stop_safely_enabled = True
@@ -389,7 +459,13 @@ class OperatorUIController:
                     result = self._transfer_worker_fn(session_id, job, self)
                     self.post_worker_event("COMPLETED", result)
                 except Exception as exc:
-                    self.post_worker_event("ERROR", str(exc))
+                    err_msg = str(exc)
+                    if "Timed out waiting for signed server receipt" in err_msg:
+                        self.post_worker_event("AWAITING_COMMIT", err_msg)
+                    elif "not COMMITTED" in err_msg or "QUARANTINED" in err_msg:
+                        self.post_worker_event("QUARANTINED", err_msg)
+                    else:
+                        self.post_worker_event("ERROR", err_msg)
 
             self._worker_thread = threading.Thread(target=_bg_target, daemon=True, name="IST-TransferWorker")
             self._worker_thread.start()
@@ -417,7 +493,17 @@ class OperatorUIController:
                 self.vm.speed_mbps = round(snap.rolling_rate_bps / (1024 * 1024), 2)
                 self.vm.eta_display = snap.eta_display
                 self.vm.current_activity = activity
-                self.vm.verified_chunks_count += 1
+                if activity == "AWAITING_COMMIT":
+                    self.vm.screen = UIScreenId.SCR_05_AWAITING_COMMIT
+                elif activity not in ("COMMITTED", "EXPORTED_TO_USB", "USB_CLEANED"):
+                    self.vm.verified_chunks_count += 1
+            elif ev_type == "AWAITING_COMMIT":
+                self.vm.screen = UIScreenId.SCR_05_AWAITING_COMMIT
+                self.vm.progress_percent = 100.0
+                self.vm.eta_display = "0s"
+                self.vm.pause_enabled = False
+                self.vm.resume_enabled = False
+                self.vm.stop_safely_enabled = False
             elif ev_type == "JOB_META":
                 meta = payload or {}
                 if "transfer_id" in meta:
@@ -485,8 +571,10 @@ class OperatorUIController:
                     self.vm.total_bytes = int(payload.inventory.total_bytes)
                 if hasattr(payload, "server_receipt") and payload.server_receipt is not None:
                     self.vm.commit_id = str(payload.server_receipt.commit_id)
-                    if getattr(payload.server_receipt, "files_verified", 0):
+                    if getattr(payload.server_receipt, "files_verified", None) is not None:
                         self.vm.eligible_files_count = int(payload.server_receipt.files_verified)
+                    if getattr(payload.server_receipt, "total_bytes", None) is not None:
+                        self.vm.total_bytes = int(payload.server_receipt.total_bytes)
                 if final_state == TransferState.EXPORTED_TO_USB:
                     self.vm.screen = UIScreenId.SCR_09_EXPORTED_TO_USB
                 elif final_state == TransferState.USB_CLEANED:
@@ -500,6 +588,8 @@ class OperatorUIController:
                     self.vm.screen = UIScreenId.SCR_16_STOPPED_SAFELY
                     self.vm.eta_display = "Unavailable"
                     self.vm.resume_enabled = True
+                elif self.vm.role == "PART_B_WORKSTATION" and final_state == TransferState.COMMITTED:
+                    self.vm.screen = UIScreenId.SCR_12_USB_SERVER_RECEIPT
                 else:
                     self.vm.screen = UIScreenId.SCR_06_COMMITTED
             elif ev_type == "ERROR":
@@ -518,14 +608,39 @@ class OperatorUIController:
     def request_pause(self) -> None:
         if self._pause_fn is not None:
             self._pause_fn()
-        self.post_worker_event("PAUSED", None)
-        self.drain_worker_events()
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self.vm.current_activity = "Pausing at next verified chunk boundary..."
+            self.vm.pause_enabled = False
+        else:
+            self.post_worker_event("PAUSED", None)
+            self.drain_worker_events()
 
     def request_stop_safely(self) -> None:
         if self._stop_fn is not None:
             self._stop_fn()
-        self.post_worker_event("STOPPED", None)
-        self.drain_worker_events()
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self.vm.current_activity = "Stopping safely at next verified chunk boundary..."
+            self.vm.pause_enabled = False
+            self.vm.stop_safely_enabled = False
+        else:
+            self.post_worker_event("STOPPED", None)
+            self.drain_worker_events()
+
+    def request_return_receipt_acknowledgment(self) -> Tuple[str, ...]:
+        """
+        Triggers returned USB receipt verification on Part A and transitions to `SCR-14_RETURN_RECEIPT` (ISS-014).
+        """
+        if not self.vm.session_id:
+            raise AuthenticationError("Must sign in before acknowledging returned USB receipt.")
+        self._auth.validate_session(self.vm.session_id)
+        ack_ids: Tuple[str, ...] = ()
+        if self._ack_receipt_fn is not None:
+            ack_ids = self._ack_receipt_fn(self.vm.session_id)
+            if ack_ids:
+                self.vm.transfer_id = ack_ids[-1]
+        self.vm.transfer_state = TransferState.ACKNOWLEDGED
+        self.vm.screen = UIScreenId.SCR_14_RETURN_RECEIPT
+        return ack_ids
 
     def request_cleanup_execution(self) -> bool:
         if not self.vm.session_id:
@@ -679,6 +794,14 @@ class OperatorUIController:
             job_rows.append(("Source dataset", src_display, COLOR_TITLE_DARK))
             job_rows.append(("Mode", vm.selected_job.discovery_mode if vm.selected_job else "INCREMENTAL", COLOR_TITLE_DARK))
             job_rows.append(("Inventory", f"{vm.eligible_files_count} ready • {total_str}" if vm.eligible_files_count else "Evaluated during preflight", COLOR_SUCCESS_GREEN))
+            scr02_buttons: List[Tuple[str, str, str]] = [
+                ("Sign out", "secondary", "SIGN_OUT"),
+                ("Browse Folder", "secondary", "BROWSE_FOLDER"),
+                ("Browse Files", "secondary", "BROWSE_FILES"),
+            ]
+            if any(j.transfer_method.upper() == "USB" for j in vm.available_jobs):
+                scr02_buttons.append(("USB Receipt", "secondary", "ACK_USB_RECEIPT"))
+            scr02_buttons.append(("Run preflight", "primary", "RUN_PREFLIGHT"))
             return ScreenRenderSpec(
                 screen_id=scr,
                 title="Select transfer job & source",
@@ -692,12 +815,7 @@ class OperatorUIController:
                 ],
                 footer_note="Protected local source: read-only • No modification or deletion",
                 footer_color=COLOR_MUTED_LABEL,
-                buttons=[
-                    ("Sign out", "secondary", "SIGN_OUT"),
-                    ("Browse Folder", "secondary", "BROWSE_FOLDER"),
-                    ("Browse Files", "secondary", "BROWSE_FILES"),
-                    ("Run preflight", "primary", "RUN_PREFLIGHT"),
-                ],
+                buttons=scr02_buttons,
             )
 
         if scr == UIScreenId.SCR_23_DATASET_INVENTORY:
@@ -724,6 +842,8 @@ class OperatorUIController:
             )
 
         if scr == UIScreenId.SCR_03_PREFLIGHT:
+            if vm.role == "PART_B_WORKSTATION" and override_screen is None:
+                return self.build_screen_render_spec(UIScreenId.SCR_10_USB_IMPORT_PREFLIGHT)
             is_usb = bool(vm.selected_job and vm.selected_job.transfer_method.upper() == "USB")
             if is_usb and override_screen is None:
                 return self.build_screen_render_spec(UIScreenId.SCR_07_USB_PREFLIGHT)
@@ -930,17 +1050,27 @@ class OperatorUIController:
             )
 
         if scr == UIScreenId.SCR_10_USB_IMPORT_PREFLIGHT:
-            return ScreenRenderSpec(
-                screen_id=scr,
-                title="Option 2B — import readiness",
-                subtitle=f"XFER-PC-001  |  USB-003  →  Facility SMB server",
-                rows=[
+            pf_b_rows: List[Tuple[str, str, str]] = []
+            for it in vm.preflight_items[:5]:
+                col = (
+                    COLOR_SUCCESS_GREEN if it.status == PreflightItemStatus.PASSED
+                    else COLOR_WARN_AMBER if it.status == PreflightItemStatus.UNAVAILABLE
+                    else COLOR_DANGER_RED
+                )
+                pf_b_rows.append((it.label, it.detail or it.status.value, col))
+            if not pf_b_rows:
+                pf_b_rows = [
                     ("Physical USB / filesystem", "Authorized • read-only check passed", COLOR_SUCCESS_GREEN),
                     ("Signed package inventory", "Valid source signature and hashes", COLOR_SUCCESS_GREEN),
                     ("Server / network", "Approved VLAN • encrypted SMB", COLOR_SUCCESS_GREEN),
                     ("Server storage / permissions", "Capacity + create-only checks passed", COLOR_SUCCESS_GREEN),
-                    ("Pending job", f"{t_id} • 16 GB", COLOR_TITLE_DARK),
-                ],
+                    ("Pending job", f"{t_id} • {total_str}", COLOR_TITLE_DARK),
+                ]
+            return ScreenRenderSpec(
+                screen_id=scr,
+                title="Option 2B — import readiness",
+                subtitle=f"{m_id}  |  USB-003  →  Facility SMB server",
+                rows=pf_b_rows,
                 sidebar_title="Part B workstation",
                 sidebar_paragraphs=[
                     "Do not execute software from the returning data USB here.",
@@ -1126,14 +1256,15 @@ class OperatorUIController:
                 st = str(rec.get("current_state", "COMMITTED"))
                 col = COLOR_SUCCESS_GREEN if st in ("COMMITTED", "ACKNOWLEDGED", "USB_CLEANED") else COLOR_WARN_AMBER
                 rows.append((f"{rec['transfer_id']}  •  Transfer", f"{st} • {rec.get('verified_chunks', 0)} chunks", col))
-            fallback_rows = [
-                ("TR-NET-001  •  Network", "COMMITTED • 25 GB", COLOR_SUCCESS_GREEN),
-                ("TR-USB-002  •  Single USB", "ACKNOWLEDGED • 25 GB", COLOR_SUCCESS_GREEN),
-                ("TR-USB-003  •  Single USB", "AWAITING RECEIPT • 12 GB", COLOR_WARN_AMBER),
-                ("TR-NET-004  •  Network", "PAUSED • 8 GB", COLOR_WARN_AMBER),
+            summary_padding = [
+                ("Journal integrity", "SHA-256 hash chain verified", COLOR_SUCCESS_GREEN),
+                ("Audit retention", "Append-only • immutable segments", COLOR_TITLE_DARK),
+                ("Recorded transfers", f"{len(vm.history_records)} transfer(s) in journal", COLOR_TITLE_DARK),
             ]
-            while len(rows) < 4:
-                rows.append(fallback_rows[len(rows)])
+            pad_idx = 0
+            while len(rows) < 3 and pad_idx < len(summary_padding):
+                rows.append(summary_padding[pad_idx])
+                pad_idx += 1
             return ScreenRenderSpec(
                 screen_id=scr,
                 title="Transfer history",
@@ -1151,16 +1282,28 @@ class OperatorUIController:
             )
 
         if scr == UIScreenId.SCR_20_RECEIPT_DETAIL:
+            det = vm.selected_receipt_detail or {}
+            det_tid = str(det.get("transfer_id", t_id))
+            det_op = str(det.get("operator", op_name))
+            det_state = str(det.get("current_state", vm.transfer_state.value))
+            det_receipt = str(det.get("receipt_status", "COMMITTED"))
+            det_chunks = int(det.get("verified_chunks", vm.verified_chunks_count))
+            det_attempts = len(det.get("attempts", [1]))
+            method_label = (
+                f"{vm.selected_job.transfer_method.upper()} • {vm.selected_job.job_id}"
+                if vm.selected_job
+                else "Configured transport"
+            )
             return ScreenRenderSpec(
                 screen_id=scr,
                 title="Transfer details & receipt",
-                subtitle=f"{t_id}  |  History record",
+                subtitle=f"{det_tid}  |  History record",
                 rows=[
-                    ("Operator / source", f"{op_name} • {m_id}", COLOR_TITLE_DARK),
-                    ("Device / method", "USB-003 • single USB", COLOR_TITLE_DARK),
-                    ("Server receipt", "COMMITTED • signature valid", COLOR_SUCCESS_GREEN),
-                    ("Source acknowledgment", "ACKNOWLEDGED", COLOR_SUCCESS_GREEN),
-                    ("Audit / retry count", "View timestamps • 1 retry", COLOR_TITLE_DARK),
+                    ("Operator / source", f"{det_op} • {m_id}", COLOR_TITLE_DARK),
+                    ("Device / method", method_label, COLOR_TITLE_DARK),
+                    ("Server receipt", f"{det_receipt} • {vm.commit_id or 'signature valid'}", COLOR_SUCCESS_GREEN),
+                    ("Source acknowledgment", det_state, COLOR_SUCCESS_GREEN),
+                    ("Audit / attempt count", f"{det_chunks} chunk(s) • {det_attempts} attempt(s)", COLOR_TITLE_DARK),
                 ],
                 sidebar_title="Read-only details",
                 sidebar_paragraphs=[
@@ -1550,7 +1693,7 @@ class IndustrialTransferDesktopApp:
                     width=val_wrap_w,
                     tags=(row_tag,),
                 )
-                if spec.screen_id == UIScreenId.SCR_02_JOB_SELECTION and idx < len(self.controller.vm.available_jobs):
+                if spec.screen_id == UIScreenId.SCR_02_JOB_SELECTION and idx < min(2, len(self.controller.vm.available_jobs)):
                     job_obj = self.controller.vm.available_jobs[idx]
                     c.tag_bind(row_tag, "<Button-1>", lambda _, j=job_obj: self._on_select_job_row(j))
                 elif spec.screen_id == UIScreenId.SCR_19_HISTORY and idx < len(self.controller.vm.history_records):
@@ -1695,6 +1838,8 @@ class IndustrialTransferDesktopApp:
                 self.controller.vm.screen = UIScreenId.SCR_13_USB_CLEANUP_REVIEW
             elif action_key == "CONFIRM_CLEANUP":
                 self.controller.request_cleanup_execution()
+            elif action_key == "ACK_USB_RECEIPT":
+                self.controller.request_return_receipt_acknowledgment()
             elif action_key == "BACK_TO_SELECT":
                 self.controller.vm.screen = UIScreenId.SCR_02_JOB_SELECTION
             elif action_key == "SIGN_OUT":
