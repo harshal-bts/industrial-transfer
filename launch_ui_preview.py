@@ -259,7 +259,9 @@ def main() -> int:
         transfer_worker_fn=_worker_fn,
         pause_fn=runner.request_pause,
         stop_fn=runner.request_stop_safely,
+        status_check_fn=runner.check_smb_receipt_status,
         ack_receipt_fn=runner.acknowledge_returned_usb_receipts,
+        smb_test_fn=runner.update_and_test_smb_host,
         allow_manual_source_browse=True,
     )
     app = IndustrialTransferDesktopApp(controller)

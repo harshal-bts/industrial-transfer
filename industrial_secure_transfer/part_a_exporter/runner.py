@@ -15,8 +15,10 @@ Part A — Exporter Orchestrator (Windows 10 Industrial PC):
 
 from __future__ import annotations
 
+import re
+import socket
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Set, Tuple, Union
 
@@ -155,6 +157,118 @@ class PartAExporterRunner:
     def request_stop_safely(self) -> None:
         """Signals the runner to stop safely at the next verified chunk boundary, retaining all files (UI-05)."""
         self._stop_requested = True
+
+    def update_and_test_smb_host(self, server_host: str) -> Tuple[bool, str]:
+        """
+        Updates the target SMB server IP/hostname at runtime from the Operator UI,
+        tests TCP 445 reachability and SMB 3.1.1 share connectivity, and returns (ok, status_message).
+        """
+        clean_host = server_host.strip()
+        if not clean_host or not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", clean_host):
+            return False, "Failed • Invalid IP address or hostname"
+        if self._config.smb_endpoint is None:
+            return False, "Failed • SMB endpoint is not configured"
+
+        old_ep = self._config.smb_endpoint
+        old_inc = str(old_ep.incoming_share_path)
+        old_rec = str(old_ep.receipt_share_path)
+        is_unc = old_inc.startswith("\\\\") or old_inc.startswith("//")
+
+        if is_unc:
+            inc_parts = [p for p in re.split(r"[\\/]", old_inc) if p]
+            rec_parts = [p for p in re.split(r"[\\/]", old_rec) if p]
+            inc_share = inc_parts[1] if len(inc_parts) >= 2 else "IndustrialIncoming"
+            rec_share = rec_parts[1] if len(rec_parts) >= 2 else "IndustrialReceipts"
+            new_inc = f"\\\\{clean_host}\\{inc_share}"
+            new_rec = f"\\\\{clean_host}\\{rec_share}"
+        else:
+            inc_share = Path(old_inc).name
+            new_inc = old_inc
+            new_rec = old_rec
+
+        new_ep = replace(
+            old_ep,
+            server_name=clean_host,
+            incoming_share_path=new_inc,
+            receipt_share_path=new_rec,
+        )
+        self._config = replace(self._config, smb_endpoint=new_ep)
+
+        if is_unc:
+            try:
+                with socket.create_connection((clean_host, 445), timeout=3.0):
+                    pass
+            except OSError as exc:
+                return False, f"Failed • Cannot reach {clean_host}:445 ({exc})"
+
+        try:
+            smb_tx = SMBTransport(self._adapter, new_ep, self._trusted_server_keys)
+            tel = smb_tx.run_preflight(required_free_bytes=0)
+            return True, f"Connected • \\\\{clean_host}\\{inc_share} (SMB {tel.dialect}, encrypted={tel.encrypted})"
+        except Exception as exc:
+            return False, f"Failed • {exc}"
+
+    def check_smb_receipt_status(self, transfer_id: str) -> Optional[VerifiedServerReceipt]:
+        """
+        Checks `IndustrialReceipts/<transfer_id>.receipt.json` on the SMB server,
+        cryptographically verifies the server's Ed25519 signature and sender binding,
+        and updates Part A's local append-only journal to COMMITTED / ACKNOWLEDGED if valid.
+        """
+        if not transfer_id or self._config.smb_endpoint is None:
+            return None
+        from industrial_secure_transfer.core.crypto import parse_strict_json
+        from industrial_secure_transfer.core.safety import safe_readonly_open, validate_confined_path
+        from industrial_secure_transfer.transports.smb_transport import verify_server_receipt_document
+
+        receipt_root = Path(self._config.smb_endpoint.receipt_share_path)
+        rel_receipt = Path(f"{transfer_id}.receipt.json")
+        try:
+            target = validate_confined_path(receipt_root, rel_receipt, must_exist=False)
+            if not target.exists() or not target.is_file():
+                return None
+            with safe_readonly_open(receipt_root, rel_receipt) as fh:
+                doc = parse_strict_json(fh.read())
+            receipt = verify_server_receipt_document(
+                doc,
+                self._trusted_server_keys,
+                expected_transfer_id=transfer_id,
+                expected_sender_id=self._config.machine_id,
+                expected_manifest_hash=str(doc.get("manifestHash", "")),
+                require_committed_status=True,
+            )
+        except Exception:
+            return None
+
+        # Record COMMITTED / ACKNOWLEDGED in local journal if not already recorded
+        hist = self._journal.get_transfer_history()
+        matched = [h for h in hist if h["transfer_id"] == transfer_id]
+        already_ack = bool(matched and matched[0].get("current_state") in ("COMMITTED", "ACKNOWLEDGED", "USB_CLEANED"))
+        if not already_ack:
+            self._journal.append_record(
+                "STATE_TRANSITION",
+                transfer_id=transfer_id,
+                attempt_id=receipt.attempt_id or "RECEIPT-SYNC",
+                operator="RECEIPT_REFRESH",
+                payload={
+                    "from_state": matched[0]["current_state"] if matched else "TRANSFERRING",
+                    "reason": f"Verified server receipt commitId={receipt.commit_id}",
+                    "to_state": TransferState.ACKNOWLEDGED.value,
+                },
+            )
+            self._journal.append_record(
+                "AUDIT_EVENT",
+                transfer_id=transfer_id,
+                attempt_id=receipt.attempt_id or "RECEIPT-SYNC",
+                operator="RECEIPT_REFRESH",
+                payload={
+                    "commit_id": receipt.commit_id,
+                    "event": "SMB_RECEIPT_REFRESH_VERIFIED",
+                    "files_verified": receipt.files_verified,
+                    "status": "ACKNOWLEDGED",
+                    "total_bytes": receipt.total_bytes,
+                },
+            )
+        return receipt
 
     def run_ui_preflight(self, job: JobConfig) -> list[Any]:
         """
@@ -574,6 +688,12 @@ class PartAExporterRunner:
                     reason=f"Create-only collision on chunk {chunk.opaque_chunk_id}; new attempt required.",
                 )
                 raise
+            except Exception as exc:
+                sm.transition_to(
+                    TransferState.INTERRUPTED,
+                    reason=f"Transfer interrupted at chunk {chunk.opaque_chunk_id}: {exc}",
+                )
+                raise
 
             # Durable checkpoint ONLY after destination read-back verification succeeded
             cp = ChunkCheckpoint(
@@ -772,10 +892,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return runner.run_ui_preflight(job)
 
     def _worker_fn(session_id: str, job: JobConfig, ctrl: OperatorUIController) -> PartAExportOutcome:
-        from industrial_secure_transfer.core.state import TransferState
-        is_resuming = ctrl.vm.transfer_state in (TransferState.PAUSED, TransferState.STOPPED)
-        t_id = ctrl.vm.transfer_id if (is_resuming and ctrl.vm.transfer_id) else generate_immutable_attempt_id("TR")
-        att_id = ctrl.vm.attempt_id if (is_resuming and ctrl.vm.attempt_id) else generate_immutable_attempt_id("ATT")
+        is_resuming = bool(ctrl.vm.is_resuming_transfer and ctrl.vm.transfer_id and ctrl.vm.attempt_id)
+        t_id = ctrl.vm.transfer_id if is_resuming else generate_immutable_attempt_id("TR")
+        att_id = ctrl.vm.attempt_id if is_resuming else generate_immutable_attempt_id("ATT")
         ctrl.post_worker_event("JOB_META", {"transfer_id": t_id, "attempt_id": att_id})
         return runner.execute_export(
             session_id,
@@ -794,7 +913,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         transfer_worker_fn=_worker_fn,
         pause_fn=runner.request_pause,
         stop_fn=runner.request_stop_safely,
+        status_check_fn=runner.check_smb_receipt_status,
         ack_receipt_fn=runner.acknowledge_returned_usb_receipts,
+        smb_test_fn=runner.update_and_test_smb_host,
         allow_manual_source_browse=True,
     )
     app = IndustrialTransferDesktopApp(controller)

@@ -161,6 +161,11 @@ class UIViewModel:
     has_safety_override_toggle: bool = False
     history_records: List[Dict[str, Any]] = field(default_factory=list)
     selected_receipt_detail: Optional[Dict[str, Any]] = None
+    # Dynamic SMB server IP/host & connection verification state (SCR-02)
+    smb_server_host: str = ""
+    smb_connection_status: str = "Not tested — click Test Connection"
+    smb_connection_ok: bool = False
+    is_resuming_transfer: bool = False
 
 
 class OperatorUIController:
@@ -182,6 +187,7 @@ class OperatorUIController:
         cleanup_fn: Optional[Callable[[str, str], Any]] = None,
         status_check_fn: Optional[Callable[[str], Any]] = None,
         ack_receipt_fn: Optional[Callable[[str], Tuple[str, ...]]] = None,
+        smb_test_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
         allow_manual_source_browse: bool = False,
     ) -> None:
         self._config = config
@@ -194,11 +200,13 @@ class OperatorUIController:
         self._cleanup_fn = cleanup_fn
         self._status_check_fn = status_check_fn
         self._ack_receipt_fn = ack_receipt_fn
+        self._smb_test_fn = smb_test_fn
         self._allow_manual_source_browse = allow_manual_source_browse
 
         self._event_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self._worker_thread: Optional[threading.Thread] = None
 
+        initial_smb_host = config.smb_endpoint.server_name if config.smb_endpoint else ""
         self.vm = UIViewModel(
             screen=UIScreenId.SCR_01_LOGIN,
             role=config.role,
@@ -211,6 +219,7 @@ class OperatorUIController:
             deferred_files_count=0,
             skipped_files_count=0,
             total_chunks_count=0,
+            smb_server_host=initial_smb_host,
         )
 
     @property
@@ -348,10 +357,54 @@ class OperatorUIController:
         self.vm.selected_job = matched[0]
         self.run_preflight(auto_start=auto_start_if_single)
 
+    def test_smb_connection(self, server_host: str) -> bool:
+        """
+        Updates the target SMB server IP/hostname from the Operator UI, tests connectivity
+        (TCP 445 + SMB 3.1.1 share verification), and updates `vm.smb_connection_ok` /
+        `vm.smb_connection_status` before allowing the operator to proceed to preflight.
+        """
+        if not self.vm.session_id:
+            raise AuthenticationError("Must sign in before testing SMB connection.")
+        self._auth.validate_session(self.vm.session_id)
+
+        clean_host = server_host.strip()
+        self.vm.smb_server_host = clean_host
+        if self._smb_test_fn is not None:
+            ok, msg = self._smb_test_fn(clean_host)
+        else:
+            ok = bool(clean_host)
+            msg = f"Connected • {clean_host}" if ok else "Failed • Enter a valid SMB Server IP / Host"
+
+        self.vm.smb_connection_ok = ok
+        self.vm.smb_connection_status = msg
+        self._journal.append_record(
+            "AUDIT_EVENT",
+            transfer_id=self.vm.transfer_id or "UI-CONFIG",
+            attempt_id="SMB-TEST",
+            operator=self.vm.operator_username or "OPERATOR",
+            payload={
+                "connected": ok,
+                "event": "SMB_CONNECTION_TESTED",
+                "server_host": clean_host,
+                "status_message": msg,
+            },
+        )
+        return ok
+
     def run_preflight(self, *, auto_start: bool = False) -> bool:
         if not self.vm.session_id or not self.vm.selected_job:
             raise SafetyViolationError("Authenticated session and selected job required for preflight.")
         self._auth.validate_session(self.vm.session_id)
+
+        # Gate SMB transfers on a verified SMB server connection before advancing to preflight
+        if (
+            self.vm.selected_job.transfer_method.upper() == "SMB"
+            and self._smb_test_fn is not None
+            and not self.vm.smb_connection_ok
+        ):
+            if not self.test_smb_connection(self.vm.smb_server_host):
+                self.vm.screen = UIScreenId.SCR_02_JOB_SELECTION
+                return False
 
         if self.vm.role == "PART_B_WORKSTATION":
             self.vm.screen = UIScreenId.SCR_10_USB_IMPORT_PREFLIGHT
@@ -430,8 +483,14 @@ class OperatorUIController:
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=5.0)
 
-        # ISS-008: Reset progress & chunk counters unless resuming a PAUSED / STOPPED transfer
-        if self.vm.transfer_state not in (TransferState.PAUSED, TransferState.STOPPED):
+        # ISS-008: Reset progress & chunk counters unless resuming a PAUSED / STOPPED / INTERRUPTED transfer
+        resuming = self.vm.transfer_state in (
+            TransferState.PAUSED,
+            TransferState.STOPPED,
+            TransferState.INTERRUPTED,
+        )
+        self.vm.is_resuming_transfer = resuming
+        if not resuming:
             self.vm.verified_bytes = 0
             self.vm.verified_chunks_count = 0
             self.vm.progress_percent = 0.0
@@ -464,6 +523,8 @@ class OperatorUIController:
                         self.post_worker_event("AWAITING_COMMIT", err_msg)
                     elif "not COMMITTED" in err_msg or "QUARANTINED" in err_msg:
                         self.post_worker_event("QUARANTINED", err_msg)
+                    elif "SMB chunk" in err_msg or "failed after" in err_msg or "unreachable" in err_msg.lower():
+                        self.post_worker_event("DISCONNECTED", err_msg)
                     else:
                         self.post_worker_event("ERROR", err_msg)
 
@@ -655,12 +716,46 @@ class OperatorUIController:
         return True
 
     def request_status_check(self) -> None:
-        if self._status_check_fn is not None and self.vm.transfer_id:
-            res = self._status_check_fn(self.vm.transfer_id)
-            if res is not None:
-                self.vm.commit_id = str(getattr(res, "commit_id", self.vm.commit_id))
-                self.vm.transfer_state = TransferState.COMMITTED
+        if self._status_check_fn is None:
+            return
+        tid = self.vm.transfer_id
+        if self.vm.screen == UIScreenId.SCR_20_RECEIPT_DETAIL and self.vm.selected_receipt_detail:
+            tid = str(self.vm.selected_receipt_detail.get("transfer_id", tid))
+        if not tid:
+            return
+        res = self._status_check_fn(tid)
+        if res is not None:
+            self.vm.commit_id = str(getattr(res, "commit_id", self.vm.commit_id))
+            if getattr(res, "files_verified", None) is not None:
+                self.vm.eligible_files_count = int(res.files_verified)
+            if getattr(res, "total_bytes", None) is not None:
+                self.vm.total_bytes = int(res.total_bytes)
+            self.vm.transfer_state = TransferState.ACKNOWLEDGED
+            self.vm.history_records = self._journal.get_transfer_history()
+            if self.vm.screen == UIScreenId.SCR_20_RECEIPT_DETAIL:
+                matched = [r for r in self.vm.history_records if r["transfer_id"] == tid]
+                if matched:
+                    self.vm.selected_receipt_detail = matched[0]
+            else:
                 self.vm.screen = UIScreenId.SCR_06_COMMITTED
+
+    def refresh_history_statuses(self) -> List[Dict[str, Any]]:
+        """
+        Polls `status_check_fn` for any non-committed transfers in history and reloads the journal.
+        """
+        if not self.vm.session_id:
+            raise AuthenticationError("Must sign in to refresh transfer history.")
+        self._auth.validate_session(self.vm.session_id)
+        records = self._journal.get_transfer_history()
+        if self._status_check_fn is not None:
+            for rec in records:
+                st = str(rec.get("current_state", ""))
+                if st not in ("COMMITTED", "ACKNOWLEDGED", "USB_CLEANED"):
+                    res = self._status_check_fn(str(rec["transfer_id"]))
+                    if res is not None and getattr(res, "commit_id", ""):
+                        self.vm.commit_id = str(res.commit_id)
+        self.vm.history_records = self._journal.get_transfer_history()
+        return self.vm.history_records
 
     def request_resume(self) -> bool:
         if not self.vm.session_id:
@@ -792,13 +887,24 @@ class OperatorUIController:
             else:
                 src_display = "Not configured"
             job_rows.append(("Source dataset", src_display, COLOR_TITLE_DARK))
-            job_rows.append(("Mode", vm.selected_job.discovery_mode if vm.selected_job else "INCREMENTAL", COLOR_TITLE_DARK))
-            job_rows.append(("Inventory", f"{vm.eligible_files_count} ready • {total_str}" if vm.eligible_files_count else "Evaluated during preflight", COLOR_SUCCESS_GREEN))
+            if vm.selected_job and vm.selected_job.transfer_method.upper() == "SMB":
+                job_rows.append(("SMB Server IP / Host", vm.smb_server_host or "Enter Laptop 2 IP", COLOR_TITLE_DARK))
+                conn_col = (
+                    COLOR_SUCCESS_GREEN
+                    if vm.smb_connection_ok
+                    else (COLOR_DANGER_RED if "Failed" in vm.smb_connection_status else COLOR_WARN_AMBER)
+                )
+                job_rows.append(("Connection status", vm.smb_connection_status, conn_col))
+            else:
+                job_rows.append(("Mode", vm.selected_job.discovery_mode if vm.selected_job else "INCREMENTAL", COLOR_TITLE_DARK))
+                job_rows.append(("Inventory", f"{vm.eligible_files_count} ready • {total_str}" if vm.eligible_files_count else "Evaluated during preflight", COLOR_SUCCESS_GREEN))
             scr02_buttons: List[Tuple[str, str, str]] = [
                 ("Sign out", "secondary", "SIGN_OUT"),
                 ("Browse Folder", "secondary", "BROWSE_FOLDER"),
                 ("Browse Files", "secondary", "BROWSE_FILES"),
             ]
+            if vm.selected_job and vm.selected_job.transfer_method.upper() == "SMB":
+                scr02_buttons.append(("Test SMB", "secondary", "TEST_SMB"))
             if any(j.transfer_method.upper() == "USB" for j in vm.available_jobs):
                 scr02_buttons.append(("USB Receipt", "secondary", "ACK_USB_RECEIPT"))
             scr02_buttons.append(("Run preflight", "primary", "RUN_PREFLIGHT"))
@@ -807,11 +913,11 @@ class OperatorUIController:
                 title="Select transfer job & source",
                 subtitle=f"Signed configuration: {m_id}  |  Operator: {op_name}",
                 rows=job_rows,
-                sidebar_title="Source & job selection",
+                sidebar_title="Source & SMB setup",
                 sidebar_paragraphs=[
+                    "Enter Laptop 2 SMB Server IP and click Test SMB to verify connection before proceeding.",
                     "Use Browse Folder or Browse Files to choose .ele files, datasets, or images from your PC.",
-                    "Selected .ele source files are read-only and encrypted with AES-256-GCM before upload.",
-                    "Click Run preflight to validate destination and start.",
+                    "Click Run preflight once SMB connection succeeds.",
                 ],
                 footer_note="Protected local source: read-only • No modification or deletion",
                 footer_color=COLOR_MUTED_LABEL,
@@ -1290,7 +1396,11 @@ class OperatorUIController:
                 ],
                 footer_note="Append-only hash-chained audit journal — read-only view",
                 footer_color=COLOR_MUTED_LABEL,
-                buttons=[("Sign out", "secondary", "SIGN_OUT"), ("View details", "primary", "OPEN_DETAIL")],
+                buttons=[
+                    ("Back to select", "secondary", "BACK_TO_SELECT"),
+                    ("Refresh", "secondary", "REFRESH_HISTORY"),
+                    ("View details", "primary", "OPEN_DETAIL"),
+                ],
             )
 
         if scr == UIScreenId.SCR_20_RECEIPT_DETAIL:
@@ -1298,7 +1408,7 @@ class OperatorUIController:
             det_tid = str(det.get("transfer_id", t_id))
             det_op = str(det.get("operator", op_name))
             det_state = str(det.get("current_state", vm.transfer_state.value))
-            det_receipt = str(det.get("receipt_status", "COMMITTED"))
+            det_receipt = str(det.get("receipt_status", "PENDING"))
             det_chunks = int(det.get("verified_chunks", vm.verified_chunks_count))
             det_attempts = len(det.get("attempts", [1]))
             method_label = (
@@ -1306,6 +1416,14 @@ class OperatorUIController:
                 if vm.selected_job
                 else "Configured transport"
             )
+            is_committed = det_receipt in ("COMMITTED", "ACKNOWLEDGED", "USB_CLEANED")
+            receipt_text = (
+                f"{det_receipt} • {vm.commit_id or 'signature valid'}"
+                if is_committed
+                else f"{det_receipt} • awaiting server receipt (click Refresh)"
+            )
+            receipt_col = COLOR_SUCCESS_GREEN if is_committed else COLOR_WARN_AMBER
+            state_col = COLOR_SUCCESS_GREEN if det_state in ("COMMITTED", "ACKNOWLEDGED", "USB_CLEANED") else COLOR_WARN_AMBER
             return ScreenRenderSpec(
                 screen_id=scr,
                 title="Transfer details & receipt",
@@ -1313,19 +1431,23 @@ class OperatorUIController:
                 rows=[
                     ("Operator / source", f"{det_op} • {m_id}", COLOR_TITLE_DARK),
                     ("Device / method", method_label, COLOR_TITLE_DARK),
-                    ("Server receipt", f"{det_receipt} • {vm.commit_id or 'signature valid'}", COLOR_SUCCESS_GREEN),
-                    ("Source acknowledgment", det_state, COLOR_SUCCESS_GREEN),
+                    ("Server receipt", receipt_text, receipt_col),
+                    ("Source acknowledgment", det_state, state_col),
                     ("Audit / attempt count", f"{det_chunks} chunk(s) • {det_attempts} attempt(s)", COLOR_TITLE_DARK),
                 ],
                 sidebar_title="Read-only details",
                 sidebar_paragraphs=[
-                    "Show manifest hash, commit ID and UTC timestamps.",
+                    "Click Refresh to check IndustrialReceipts for a newly signed server COMMITTED receipt.",
                     "Do not display credentials, keys or plaintext data.",
                     "Copy support reference, not payload.",
                 ],
                 footer_note="No edit, delete, format or override options",
                 footer_color=COLOR_MUTED_LABEL,
-                buttons=[("Back to history", "secondary", "OPEN_HISTORY"), ("Copy support ID", "primary", "COPY_ID")],
+                buttons=[
+                    ("Back to history", "secondary", "OPEN_HISTORY"),
+                    ("Refresh", "secondary", "REFRESH_DETAIL"),
+                    ("Copy support ID", "primary", "COPY_ID"),
+                ],
             )
 
         if scr == UIScreenId.SCR_21_SAFE_SIGNOUT:
@@ -1354,23 +1476,23 @@ class OperatorUIController:
             return ScreenRenderSpec(
                 screen_id=scr,
                 title="Connection interrupted — waiting",
-                subtitle=f"{t_id}  |  Part B  |  SMB connection lost",
+                subtitle=f"{t_id}  |  {m_id}  |  SMB connection lost",
                 show_progress_bar=True,
                 progress_title="Last verified progress",
                 progress_percent=pct,
                 rows=[
-                    ("Verified destination", "16 / 25 packages", COLOR_SUCCESS_GREEN),
-                    ("Current attempt", "Interrupted • retained", COLOR_WARN_AMBER),
-                    ("Connection", "Unavailable • reconnect approved LAN", COLOR_DANGER_RED),
+                    ("Verified destination", f"{chunks_str} ({verified_str} / {total_str})", COLOR_SUCCESS_GREEN),
+                    ("Current attempt", f"{vm.attempt_id or 'Active'} • checkpoint retained", COLOR_WARN_AMBER),
+                    ("Connection", "Unavailable • reconnect Wi-Fi / LAN & click Retry", COLOR_DANGER_RED),
                     ("ETA", "Unavailable until connected", COLOR_TITLE_DARK),
                 ],
                 sidebar_title="Recover safely",
                 sidebar_paragraphs=[
                     "Reconnect approved wired or wireless VLAN.",
-                    "For USB loss, reconnect the same registered device.",
-                    "Resume after revalidation.",
+                    "Already verified chunks on the server will be skipped automatically.",
+                    "Click Retry connection to resume from the exact checkpoint.",
                 ],
-                footer_note="No automatic deletion or overwrite",
+                footer_note="No automatic deletion or overwrite — delta resume ready",
                 footer_color=COLOR_WARN_AMBER,
                 buttons=[("Stop safely", "danger_outline", "STOP_SAFELY"), ("Retry connection", "primary", "RESUME")],
             )
@@ -1507,6 +1629,23 @@ class IndustrialTransferDesktopApp:
             width=18,
         )
         self._pass_entry.bind("<Return>", lambda _: self._handle_action("SIGN_IN"))
+
+        # Embedded SMB Server IP / Host entry used on SCR-02 Job Selection screen
+        self._smb_host_entry = tk.Entry(
+            self.canvas,
+            font=("Segoe UI", 11, "bold"),
+            fg=COLOR_TITLE_DARK,
+            bg=COLOR_SURFACE_BG,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=COLOR_CARD_BORDER,
+            highlightcolor=COLOR_PRIMARY_BLUE,
+            width=22,
+        )
+        if controller.vm.smb_server_host:
+            self._smb_host_entry.insert(0, controller.vm.smb_server_host)
+        self._smb_host_entry.bind("<Return>", lambda _: self._handle_action("TEST_SMB"))
+        self._smb_host_entry.bind("<KeyRelease>", self._on_smb_host_edited)
 
         self._last_canvas_size: Tuple[int, int] = (0, 0)
         self.canvas.bind("<Configure>", self._on_canvas_resize)
@@ -1693,6 +1832,21 @@ class IndustrialTransferDesktopApp:
                     tags=("toggle_mask_btn",),
                 )
                 c.tag_bind(tid, "<Button-1>", lambda _: self._on_toggle_mask())
+            elif spec.screen_id == UIScreenId.SCR_02_JOB_SELECTION and lbl == "SMB Server IP / Host":
+                self._smb_host_entry.configure(width=max(14, int((val_wrap_w - 130) / 9)))
+                c.create_window(val_x, row_y, window=self._smb_host_entry, anchor="w")
+                test_lbl_id = c.create_text(
+                    min(lx2 - 120, val_x + max(135.0, val_wrap_w - 120.0)),
+                    row_y,
+                    text="[Test Connection]",
+                    fill=COLOR_PRIMARY_BLUE,
+                    font=("Segoe UI", 10, "bold"),
+                    anchor="w",
+                    tags=("inline_test_smb_btn",),
+                )
+                c.tag_bind(test_lbl_id, "<Button-1>", lambda _: self._handle_action("TEST_SMB"))
+                c.tag_bind(test_lbl_id, "<Enter>", lambda _: c.configure(cursor="hand2"))
+                c.tag_bind(test_lbl_id, "<Leave>", lambda _: c.configure(cursor=""))
             else:
                 row_tag = f"row_{idx}"
                 c.create_text(
@@ -1800,6 +1954,13 @@ class IndustrialTransferDesktopApp:
         self._pass_entry.configure(show="•" if masked else "")
         self.render_current_screen()
 
+    def _on_smb_host_edited(self, _event: Any = None) -> None:
+        typed = self._smb_host_entry.get().strip()
+        if typed != self.controller.vm.smb_server_host:
+            self.controller.vm.smb_server_host = typed
+            self.controller.vm.smb_connection_ok = False
+            self.controller.vm.smb_connection_status = "Not tested — click Test Connection"
+
     def _handle_action(self, action_key: str) -> None:
         try:
             if action_key == "SIGN_IN":
@@ -1833,9 +1994,17 @@ class IndustrialTransferDesktopApp:
                 )
                 if chosen_files:
                     self.controller.set_custom_source_files(tuple(chosen_files))
+            elif action_key == "TEST_SMB":
+                typed_host = self._smb_host_entry.get().strip()
+                self.controller.test_smb_connection(typed_host)
             elif action_key == "RUN_PREFLIGHT":
                 if self.controller.vm.selected_job is None and self.controller.vm.available_jobs:
                     self.controller.vm.selected_job = self.controller.vm.available_jobs[0]
+                if self.controller.vm.selected_job and self.controller.vm.selected_job.transfer_method.upper() == "SMB":
+                    typed_host = self._smb_host_entry.get().strip()
+                    if typed_host != self.controller.vm.smb_server_host:
+                        self.controller.vm.smb_server_host = typed_host
+                        self.controller.vm.smb_connection_ok = False
                 self.controller.run_preflight(auto_start=False)
             elif action_key == "START_TRANSFER":
                 self.controller.start_transfer_async()
@@ -1847,6 +2016,16 @@ class IndustrialTransferDesktopApp:
                 self.controller.request_stop_safely()
             elif action_key == "CHECK_STATUS":
                 self.controller.request_status_check()
+            elif action_key == "REFRESH_DETAIL":
+                self.controller.request_status_check()
+            elif action_key == "REFRESH_HISTORY":
+                self.controller.refresh_history_statuses()
+            elif action_key == "COPY_ID":
+                det = self.controller.vm.selected_receipt_detail or {}
+                sup_id = str(det.get("transfer_id", self.controller.vm.transfer_id or ""))
+                if sup_id:
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(sup_id)
             elif action_key == "OPEN_HISTORY":
                 self.controller.open_history_view()
             elif action_key == "OPEN_DETAIL":
