@@ -161,11 +161,14 @@ class UIViewModel:
     has_safety_override_toggle: bool = False
     history_records: List[Dict[str, Any]] = field(default_factory=list)
     selected_receipt_detail: Optional[Dict[str, Any]] = None
-    # Dynamic SMB server IP/host & connection verification state (SCR-02)
+    # Dynamic SMB server IP/host, credentials & transfer options (SCR-02)
     smb_server_host: str = ""
-    smb_connection_status: str = "Not tested — click Test Connection"
+    smb_username: str = "ist_transfer"
+    smb_connection_status: str = "Not tested — click Test SMB"
     smb_connection_ok: bool = False
     is_resuming_transfer: bool = False
+    chunk_size_mb: int = 32
+    encryption_mode: str = "AES-256-GCM"
 
 
 class OperatorUIController:
@@ -187,7 +190,7 @@ class OperatorUIController:
         cleanup_fn: Optional[Callable[[str, str], Any]] = None,
         status_check_fn: Optional[Callable[[str], Any]] = None,
         ack_receipt_fn: Optional[Callable[[str], Tuple[str, ...]]] = None,
-        smb_test_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
+        smb_test_fn: Optional[Callable[..., Tuple[bool, str]]] = None,
         allow_manual_source_browse: bool = False,
     ) -> None:
         self._config = config
@@ -207,12 +210,15 @@ class OperatorUIController:
         self._worker_thread: Optional[threading.Thread] = None
 
         initial_smb_host = config.smb_endpoint.server_name if config.smb_endpoint else ""
+        first_job = config.jobs[0] if config.jobs else None
+        init_chunk_mb = max(1, first_job.chunk_size_bytes // (1024 * 1024)) if first_job else 32
+        init_enc_mode = first_job.encryption_mode if first_job else "AES-256-GCM"
         self.vm = UIViewModel(
             screen=UIScreenId.SCR_01_LOGIN,
             role=config.role,
             machine_id=config.machine_id,
             available_jobs=list(config.jobs),
-            selected_job=config.jobs[0] if config.jobs else None,
+            selected_job=first_job,
             transfer_id="",
             attempt_id="",
             eligible_files_count=0,
@@ -220,6 +226,8 @@ class OperatorUIController:
             skipped_files_count=0,
             total_chunks_count=0,
             smb_server_host=initial_smb_host,
+            chunk_size_mb=init_chunk_mb,
+            encryption_mode=init_enc_mode,
         )
 
     @property
@@ -357,20 +365,79 @@ class OperatorUIController:
         self.vm.selected_job = matched[0]
         self.run_preflight(auto_start=auto_start_if_single)
 
-    def test_smb_connection(self, server_host: str) -> bool:
+    def set_chunk_size_mb(self, size_mb: int) -> None:
+        """Adjusts the active job's chunk size (16, 32, 64, 128, 256 MB) from the Operator UI."""
+        if not self.vm.session_id:
+            raise AuthenticationError("Must sign in before changing chunk size.")
+        self._auth.validate_session(self.vm.session_id)
+        if size_mb not in (4, 16, 32, 64, 128, 256):
+            raise SafetyViolationError(f"Unsupported chunk size: {size_mb} MB.")
+        self.vm.chunk_size_mb = size_mb
+        if self.vm.selected_job is not None:
+            updated_job = replace(self.vm.selected_job, chunk_size_bytes=size_mb * 1024 * 1024)
+            self.vm.selected_job = updated_job
+            self.vm.available_jobs = [
+                updated_job if j.job_id == updated_job.job_id else j
+                for j in self.vm.available_jobs
+            ]
+            self._journal.append_record(
+                "AUDIT_EVENT",
+                transfer_id=self.vm.transfer_id or "UI-CONFIG",
+                attempt_id="CHUNK-SIZE",
+                operator=self.vm.operator_username or "OPERATOR",
+                payload={"chunk_size_mb": size_mb, "event": "CHUNK_SIZE_UPDATED", "job_id": updated_job.job_id},
+            )
+
+    def set_encryption_mode(self, mode: str) -> None:
+        """Selects application payload encryption mode ('AES-256-GCM' or 'NONE') from the Operator UI."""
+        if not self.vm.session_id:
+            raise AuthenticationError("Must sign in before changing encryption mode.")
+        self._auth.validate_session(self.vm.session_id)
+        clean_mode = mode.strip().upper()
+        if clean_mode not in ("AES-256-GCM", "NONE"):
+            raise SafetyViolationError(f"Unsupported encryption mode: {mode}")
+        self.vm.encryption_mode = clean_mode
+        if self.vm.selected_job is not None:
+            updated_job = replace(self.vm.selected_job, encryption_mode=clean_mode)
+            self.vm.selected_job = updated_job
+            self.vm.available_jobs = [
+                updated_job if j.job_id == updated_job.job_id else j
+                for j in self.vm.available_jobs
+            ]
+            self._journal.append_record(
+                "AUDIT_EVENT",
+                transfer_id=self.vm.transfer_id or "UI-CONFIG",
+                attempt_id="ENC-MODE",
+                operator=self.vm.operator_username or "OPERATOR",
+                payload={"encryption_mode": clean_mode, "event": "ENCRYPTION_MODE_UPDATED", "job_id": updated_job.job_id},
+            )
+
+    def test_smb_connection(
+        self,
+        server_host: str,
+        smb_username: str = "",
+        smb_password: str = "",
+    ) -> bool:
         """
-        Updates the target SMB server IP/hostname from the Operator UI, tests connectivity
-        (TCP 445 + SMB 3.1.1 share verification), and updates `vm.smb_connection_ok` /
-        `vm.smb_connection_status` before allowing the operator to proceed to preflight.
+        Updates the target SMB server IP/hostname from the Operator UI, optionally connects
+        SMB shares using UI-entered credentials (never logging the password), tests connectivity
+        (TCP 445 + SMB 3.1.1 share verification), and updates `vm.smb_connection_ok`.
         """
         if not self.vm.session_id:
             raise AuthenticationError("Must sign in before testing SMB connection.")
         self._auth.validate_session(self.vm.session_id)
 
         clean_host = server_host.strip()
+        clean_user = smb_username.strip()
         self.vm.smb_server_host = clean_host
+        if clean_user:
+            self.vm.smb_username = clean_user
+
         if self._smb_test_fn is not None:
-            ok, msg = self._smb_test_fn(clean_host)
+            try:
+                ok, msg = self._smb_test_fn(clean_host, clean_user, smb_password)
+            except TypeError:
+                ok, msg = self._smb_test_fn(clean_host)
         else:
             ok = bool(clean_host)
             msg = f"Connected • {clean_host}" if ok else "Failed • Enter a valid SMB Server IP / Host"
@@ -386,6 +453,7 @@ class OperatorUIController:
                 "connected": ok,
                 "event": "SMB_CONNECTION_TESTED",
                 "server_host": clean_host,
+                "smb_user": clean_user or self.vm.smb_username,
                 "status_message": msg,
             },
         )
@@ -889,6 +957,8 @@ class OperatorUIController:
             job_rows.append(("Source dataset", src_display, COLOR_TITLE_DARK))
             if vm.selected_job and vm.selected_job.transfer_method.upper() == "SMB":
                 job_rows.append(("SMB Server IP / Host", vm.smb_server_host or "Enter Laptop 2 IP", COLOR_TITLE_DARK))
+                job_rows.append(("SMB Credentials", f"{vm.smb_username} • ••••••••", COLOR_TITLE_DARK))
+                job_rows.append(("Chunk / Encryption", f"{vm.chunk_size_mb} MB • {vm.encryption_mode}", COLOR_TITLE_DARK))
                 conn_col = (
                     COLOR_SUCCESS_GREEN
                     if vm.smb_connection_ok
@@ -896,7 +966,7 @@ class OperatorUIController:
                 )
                 job_rows.append(("Connection status", vm.smb_connection_status, conn_col))
             else:
-                job_rows.append(("Mode", vm.selected_job.discovery_mode if vm.selected_job else "INCREMENTAL", COLOR_TITLE_DARK))
+                job_rows.append(("Chunk / Encryption", f"{vm.chunk_size_mb} MB • {vm.encryption_mode}", COLOR_TITLE_DARK))
                 job_rows.append(("Inventory", f"{vm.eligible_files_count} ready • {total_str}" if vm.eligible_files_count else "Evaluated during preflight", COLOR_SUCCESS_GREEN))
             scr02_buttons: List[Tuple[str, str, str]] = [
                 ("Sign out", "secondary", "SIGN_OUT"),
@@ -1587,8 +1657,8 @@ class IndustrialTransferDesktopApp:
         self.root.title(
             f"SECURE DATA TRANSFER — {controller.vm.role} ({controller.vm.machine_id})"
         )
-        self.root.geometry("1060x520")
-        self.root.minsize(780, 460)
+        self.root.geometry("1100x580")
+        self.root.minsize(840, 520)
         self.root.configure(bg=COLOR_SURFACE_BG)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
 
@@ -1646,6 +1716,77 @@ class IndustrialTransferDesktopApp:
             self._smb_host_entry.insert(0, controller.vm.smb_server_host)
         self._smb_host_entry.bind("<Return>", lambda _: self._handle_action("TEST_SMB"))
         self._smb_host_entry.bind("<KeyRelease>", self._on_smb_host_edited)
+
+        # Embedded SMB Credentials frame (Username + Masked Password) for SCR-02
+        from tkinter import ttk
+
+        self._smb_creds_frame = tk.Frame(self.canvas, bg=COLOR_SURFACE_BG)
+        tk.Label(
+            self._smb_creds_frame, text="User:", font=("Segoe UI", 9),
+            fg=COLOR_MUTED_LABEL, bg=COLOR_SURFACE_BG,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        self._smb_user_entry = tk.Entry(
+            self._smb_creds_frame,
+            font=("Segoe UI", 10, "bold"),
+            fg=COLOR_TITLE_DARK,
+            bg=COLOR_SURFACE_BG,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=COLOR_CARD_BORDER,
+            highlightcolor=COLOR_PRIMARY_BLUE,
+            width=14,
+        )
+        self._smb_user_entry.insert(0, controller.vm.smb_username or "ist_transfer")
+        self._smb_user_entry.pack(side=tk.LEFT, padx=(0, 10))
+        tk.Label(
+            self._smb_creds_frame, text="Pass:", font=("Segoe UI", 9),
+            fg=COLOR_MUTED_LABEL, bg=COLOR_SURFACE_BG,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        self._smb_pass_entry = tk.Entry(
+            self._smb_creds_frame,
+            font=("Segoe UI", 10, "bold"),
+            fg=COLOR_TITLE_DARK,
+            bg=COLOR_SURFACE_BG,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=COLOR_CARD_BORDER,
+            highlightcolor=COLOR_PRIMARY_BLUE,
+            show="•",
+            width=14,
+        )
+        self._smb_pass_entry.pack(side=tk.LEFT)
+        self._smb_pass_entry.bind("<Return>", lambda _: self._handle_action("TEST_SMB"))
+
+        # Embedded Chunk Size & Encryption Mode dropdowns for SCR-02
+        self._options_frame = tk.Frame(self.canvas, bg=COLOR_SURFACE_BG)
+        self._chunk_var = tk.StringVar(value=f"{controller.vm.chunk_size_mb} MB")
+        self._chunk_combo = ttk.Combobox(
+            self._options_frame,
+            textvariable=self._chunk_var,
+            values=["16 MB", "32 MB", "64 MB", "128 MB", "256 MB"],
+            state="readonly",
+            width=9,
+            font=("Segoe UI", 10),
+        )
+        self._chunk_combo.pack(side=tk.LEFT, padx=(0, 10))
+        self._chunk_combo.bind("<<ComboboxSelected>>", self._on_chunk_size_changed)
+
+        init_enc_label = (
+            "AES-256-GCM (Encrypted)"
+            if controller.vm.encryption_mode == "AES-256-GCM"
+            else "None (No Encryption)"
+        )
+        self._enc_var = tk.StringVar(value=init_enc_label)
+        self._enc_combo = ttk.Combobox(
+            self._options_frame,
+            textvariable=self._enc_var,
+            values=["AES-256-GCM (Encrypted)", "None (No Encryption)"],
+            state="readonly",
+            width=23,
+            font=("Segoe UI", 10),
+        )
+        self._enc_combo.pack(side=tk.LEFT)
+        self._enc_combo.bind("<<ComboboxSelected>>", self._on_encryption_mode_changed)
 
         self._last_canvas_size: Tuple[int, int] = (0, 0)
         self.canvas.bind("<Configure>", self._on_canvas_resize)
@@ -1847,6 +1988,10 @@ class IndustrialTransferDesktopApp:
                 c.tag_bind(test_lbl_id, "<Button-1>", lambda _: self._handle_action("TEST_SMB"))
                 c.tag_bind(test_lbl_id, "<Enter>", lambda _: c.configure(cursor="hand2"))
                 c.tag_bind(test_lbl_id, "<Leave>", lambda _: c.configure(cursor=""))
+            elif spec.screen_id == UIScreenId.SCR_02_JOB_SELECTION and lbl == "SMB Credentials":
+                c.create_window(val_x, row_y, window=self._smb_creds_frame, anchor="w")
+            elif spec.screen_id == UIScreenId.SCR_02_JOB_SELECTION and lbl == "Chunk / Encryption":
+                c.create_window(val_x, row_y, window=self._options_frame, anchor="w")
             else:
                 row_tag = f"row_{idx}"
                 c.create_text(
@@ -1959,7 +2104,19 @@ class IndustrialTransferDesktopApp:
         if typed != self.controller.vm.smb_server_host:
             self.controller.vm.smb_server_host = typed
             self.controller.vm.smb_connection_ok = False
-            self.controller.vm.smb_connection_status = "Not tested — click Test Connection"
+            self.controller.vm.smb_connection_status = "Not tested — click Test SMB"
+
+    def _on_chunk_size_changed(self, _event: Any = None) -> None:
+        raw = self._chunk_var.get().replace("MB", "").strip()
+        if raw.isdigit():
+            self.controller.set_chunk_size_mb(int(raw))
+            self.render_current_screen()
+
+    def _on_encryption_mode_changed(self, _event: Any = None) -> None:
+        raw = self._enc_var.get()
+        mode = "NONE" if raw.startswith("None") else "AES-256-GCM"
+        self.controller.set_encryption_mode(mode)
+        self.render_current_screen()
 
     def _handle_action(self, action_key: str) -> None:
         try:
@@ -1996,15 +2153,18 @@ class IndustrialTransferDesktopApp:
                     self.controller.set_custom_source_files(tuple(chosen_files))
             elif action_key == "TEST_SMB":
                 typed_host = self._smb_host_entry.get().strip()
-                self.controller.test_smb_connection(typed_host)
+                typed_user = self._smb_user_entry.get().strip()
+                typed_pass = self._smb_pass_entry.get()
+                self.controller.test_smb_connection(typed_host, typed_user, typed_pass)
             elif action_key == "RUN_PREFLIGHT":
                 if self.controller.vm.selected_job is None and self.controller.vm.available_jobs:
                     self.controller.vm.selected_job = self.controller.vm.available_jobs[0]
                 if self.controller.vm.selected_job and self.controller.vm.selected_job.transfer_method.upper() == "SMB":
                     typed_host = self._smb_host_entry.get().strip()
-                    if typed_host != self.controller.vm.smb_server_host:
-                        self.controller.vm.smb_server_host = typed_host
-                        self.controller.vm.smb_connection_ok = False
+                    typed_user = self._smb_user_entry.get().strip()
+                    typed_pass = self._smb_pass_entry.get()
+                    if typed_host != self.controller.vm.smb_server_host or (typed_pass and not self.controller.vm.smb_connection_ok):
+                        self.controller.test_smb_connection(typed_host, typed_user, typed_pass)
                 self.controller.run_preflight(auto_start=False)
             elif action_key == "START_TRANSFER":
                 self.controller.start_transfer_async()

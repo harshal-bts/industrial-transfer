@@ -356,8 +356,12 @@ class IngestionServerService:
                     )
                 chunk_files_by_index[c_idx] = cid
 
-            # 3. Unwrap per-transfer DEK with server RSA-OAEP-SHA256 private key and decrypt inner manifest
-            dek = unwrap_dek_rsa_oaep(str(outer_manifest["wrappedKey"]), self._rsa_priv_key)
+            # 3. Unwrap per-transfer DEK (when AES-256-GCM enabled) and decode/decrypt inner manifest
+            enc_mode = str(outer_manifest.get("encryptionMode", "AES-256-GCM")).upper()
+            if enc_mode == "NONE":
+                dek: Optional[bytes] = None
+            else:
+                dek = unwrap_dek_rsa_oaep(str(outer_manifest["wrappedKey"]), self._rsa_priv_key)
             inner_manifest = decrypt_inner_manifest(outer_manifest, dek)
 
             dataset_id = str(inner_manifest["datasetId"])
@@ -438,7 +442,11 @@ class IngestionServerService:
                         )
                         with safe_readonly_open(self._incoming_root, rel_attempt_dir / chunk_files_by_index[c_idx]) as cfh:
                             cipher_blob = cfh.read()
-                        decrypted_payload = decrypt_chunk_aes_gcm(dek, cipher_blob, aad)
+                        if enc_mode == "NONE":
+                            decrypted_payload = cipher_blob
+                        else:
+                            assert dek is not None
+                            decrypted_payload = decrypt_chunk_aes_gcm(dek, cipher_blob, aad)
                         if len(decrypted_payload) != plain_sz:
                             raise IntegrityVerificationError(f"Decrypted payload size mismatch on chunk {c_idx}.")
 
@@ -446,6 +454,7 @@ class IngestionServerService:
                             decrypted_payload,
                             codec,
                             expected_uncompressed_size=uncomp_sz,
+                            max_chunk_bytes=256 * 1024 * 1024,
                             max_ratio=self._config.max_compression_ratio,
                         )
                         if sha256_hex(raw_slice) != exp_slice_sha:

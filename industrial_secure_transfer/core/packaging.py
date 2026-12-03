@@ -118,7 +118,7 @@ def decompress_slice_bounded(
     codec: str,
     *,
     expected_uncompressed_size: int,
-    max_chunk_bytes: int = 64 * 1024 * 1024,
+    max_chunk_bytes: int = 256 * 1024 * 1024,
     max_ratio: float = 1200.0,
 ) -> bytes:
     """
@@ -189,9 +189,13 @@ class StreamingPackager:
         chunk_size_bytes: int = DEFAULT_CHUNK_SIZE_BYTES,
         dek: Optional[bytes] = None,
         nonce_prefix: Optional[bytes] = None,
+        encryption_mode: str = "AES-256-GCM",
     ) -> None:
-        if chunk_size_bytes <= 0 or chunk_size_bytes > 64 * 1024 * 1024:
-            raise ValueError("chunk_size_bytes must be in (0, 64 MiB].")
+        if chunk_size_bytes <= 0 or chunk_size_bytes > 256 * 1024 * 1024:
+            raise ValueError("chunk_size_bytes must be in (0, 256 MiB].")
+        enc_mode = encryption_mode.upper()
+        if enc_mode not in {"AES-256-GCM", "NONE"}:
+            raise ValueError(f"Unsupported encryption_mode '{encryption_mode}'. Expected AES-256-GCM or NONE.")
         self._transfer_id = transfer_id
         self._attempt_id = attempt_id
         self._sender_id = sender_id
@@ -201,6 +205,7 @@ class StreamingPackager:
         self._recipient_pub_key = recipient_rsa_public_key
         self._inventory = inventory
         self._chunk_size = chunk_size_bytes
+        self._encryption_mode = enc_mode
 
         self._dek = dek if dek is not None else generate_dek()
         self._nonce_gen = NonceGenerator(prefix_4b=nonce_prefix)
@@ -293,7 +298,10 @@ class StreamingPackager:
                         cipher_digest = str(prev_m["cipher_sha256"])
                         cipher_blob = b""
                     else:
-                        cipher_blob = encrypt_chunk_aes_gcm(self._dek, nonce, payload_to_encrypt, aad)
+                        if self._encryption_mode == "NONE":
+                            cipher_blob = payload_to_encrypt
+                        else:
+                            cipher_blob = encrypt_chunk_aes_gcm(self._dek, nonce, payload_to_encrypt, aad)
                         cipher_sz = len(cipher_blob)
                         cipher_digest = sha256_hex(cipher_blob)
 
@@ -374,18 +382,22 @@ class StreamingPackager:
             "version": 1,
         }
         inner_bytes = canonical_json_bytes(inner_manifest)
-        # Use a dedicated high counter index for the inner manifest encryption nonce
-        manifest_nonce = self._nonce_gen.next_nonce(explicit_index=(1 << 63) - 1)
-        inner_aad = INNER_MANIFEST_AAD_PREFIX + f"{self._transfer_id}:{self._attempt_id}".encode("utf-8")
-        encrypted_inner_blob = encrypt_chunk_aes_gcm(self._dek, manifest_nonce, inner_bytes, inner_aad)
-        encrypted_inner_b64 = base64.b64encode(encrypted_inner_blob).decode("ascii")
-
-        wrapped_key_b64 = wrap_dek_rsa_oaep(self._dek, self._recipient_pub_key)
+        if self._encryption_mode == "NONE":
+            encrypted_inner_b64 = base64.b64encode(inner_bytes).decode("ascii")
+            wrapped_key_b64 = "NONE"
+        else:
+            # Use a dedicated high counter index for the inner manifest encryption nonce
+            manifest_nonce = self._nonce_gen.next_nonce(explicit_index=(1 << 63) - 1)
+            inner_aad = INNER_MANIFEST_AAD_PREFIX + f"{self._transfer_id}:{self._attempt_id}".encode("utf-8")
+            encrypted_inner_blob = encrypt_chunk_aes_gcm(self._dek, manifest_nonce, inner_bytes, inner_aad)
+            encrypted_inner_b64 = base64.b64encode(encrypted_inner_blob).decode("ascii")
+            wrapped_key_b64 = wrap_dek_rsa_oaep(self._dek, self._recipient_pub_key)
 
         outer_doc: Dict[str, Any] = {
             "attemptId": self._attempt_id,
             "chunks": self._outer_chunks_meta,
             "encryptedManifest": encrypted_inner_b64,
+            "encryptionMode": self._encryption_mode,
             "recipientKeyId": self._recipient_key_id,
             "senderId": self._sender_id,
             "signingKeyId": self._sender_signing_key_id,
@@ -446,18 +458,24 @@ def verify_outer_manifest_envelope(
 
 def decrypt_inner_manifest(
     outer_manifest: Dict[str, Any],
-    dek: bytes,
+    dek: Optional[bytes],
 ) -> Dict[str, Any]:
     """
-    Decrypts and parses the authenticated inner manifest using the unwrapped DEK.
+    Decrypts (or decodes when encryptionMode == 'NONE') and parses the inner manifest.
     (Used ONLY on Part C Ingestion Server).
     """
     transfer_id = str(outer_manifest["transferId"])
     attempt_id = str(outer_manifest["attemptId"])
+    enc_mode = str(outer_manifest.get("encryptionMode", "AES-256-GCM")).upper()
     enc_b64 = str(outer_manifest["encryptedManifest"])
     blob = base64.b64decode(enc_b64.encode("ascii"), validate=True)
-    inner_aad = INNER_MANIFEST_AAD_PREFIX + f"{transfer_id}:{attempt_id}".encode("utf-8")
-    plain_bytes = decrypt_chunk_aes_gcm(dek, blob, inner_aad)
+    if enc_mode == "NONE":
+        plain_bytes = blob
+    else:
+        if dek is None:
+            raise PackagingError("Missing DEK for AES-256-GCM encrypted inner manifest.")
+        inner_aad = INNER_MANIFEST_AAD_PREFIX + f"{transfer_id}:{attempt_id}".encode("utf-8")
+        plain_bytes = decrypt_chunk_aes_gcm(dek, blob, inner_aad)
     inner = parse_strict_json(plain_bytes)
     if inner.get("transferId") != transfer_id or inner.get("attemptId") != attempt_id:
         raise PackagingError("Inner manifest transferId/attemptId mismatch with outer manifest.")

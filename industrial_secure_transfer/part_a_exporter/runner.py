@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import socket
+import subprocess
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -158,10 +159,17 @@ class PartAExporterRunner:
         """Signals the runner to stop safely at the next verified chunk boundary, retaining all files (UI-05)."""
         self._stop_requested = True
 
-    def update_and_test_smb_host(self, server_host: str) -> Tuple[bool, str]:
+    def update_and_test_smb_host(
+        self,
+        server_host: str,
+        smb_username: str = "",
+        smb_password: str = "",
+    ) -> Tuple[bool, str]:
         """
         Updates the target SMB server IP/hostname at runtime from the Operator UI,
-        tests TCP 445 reachability and SMB 3.1.1 share connectivity, and returns (ok, status_message).
+        optionally authenticates the Windows SMB session (`net use`) using UI-entered
+        credentials in the UI's own logon token (never logging the password), tests
+        TCP 445 reachability and SMB 3.1.1 share connectivity, and returns (ok, status_message).
         """
         clean_host = server_host.strip()
         if not clean_host or not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", clean_host):
@@ -200,6 +208,36 @@ class PartAExporterRunner:
                     pass
             except OSError as exc:
                 return False, f"Failed • Cannot reach {clean_host}:445 ({exc})"
+
+            clean_user = smb_username.strip()
+            if clean_user and smb_password and sys.platform == "win32":
+                qualified_user = (
+                    clean_user
+                    if ("\\" in clean_user or "@" in clean_user)
+                    else f"{clean_host}\\{clean_user}"
+                )
+                create_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                for share_unc in (new_inc, new_rec):
+                    try:
+                        proc = subprocess.run(
+                            ["net", "use", share_unc, f"/user:{qualified_user}", smb_password],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=10.0,
+                            check=False,
+                            creationflags=create_flags,
+                        )
+                    except subprocess.TimeoutExpired:
+                        return False, f"Failed • SMB authentication timed out for '{qualified_user}' — verify username/password"
+                    except OSError as exc:
+                        return False, f"Failed • Could not invoke Windows SMB client ({exc})"
+                    if proc.returncode != 0:
+                        err_detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                        short_err = err_detail[-1] if err_detail else f"SMB auth error (code {proc.returncode})"
+                        # Ignore if share is already connected under the same user
+                        if "already" not in short_err.lower() and "1219" not in short_err:
+                            return False, f"Failed • SMB auth error ({short_err})"
 
         try:
             smb_tx = SMBTransport(self._adapter, new_ep, self._trusted_server_keys)
@@ -643,6 +681,7 @@ class PartAExporterRunner:
             chunk_size_bytes=job.chunk_size_bytes,
             dek=resume_dek,
             nonce_prefix=resume_nonce_prefix,
+            encryption_mode=job.encryption_mode,
         )
         self._active_attempt_keys[(t_id, att_id)] = (packager.dek, packager.nonce_prefix)
 

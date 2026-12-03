@@ -77,9 +77,10 @@ class JobConfig:
     require_completion_marker: bool = True
     completion_marker_filename: str = "_DATASET_READY.marker"
     stability_window_seconds: float = 5.0
-    chunk_size_bytes: int = 32 * 1024 * 1024  # 32 MiB default
+    chunk_size_bytes: int = 32 * 1024 * 1024  # 32 MiB default (adjustable up to 256 MiB)
     require_prior_receipt_for_usb: bool = True
     selected_relative_files: Tuple[str, ...] = ()
+    encryption_mode: str = "AES-256-GCM"  # "AES-256-GCM" or "NONE"
 
 
 @dataclass(frozen=True)
@@ -226,8 +227,11 @@ def validate_and_parse_config(
         if mode not in VALID_MODES:
             raise ConfigurationError(f"Invalid job discovery_mode '{mode}'.")
         chunk_sz = int(j.get("chunk_size_bytes", 32 * 1024 * 1024))
-        if chunk_sz < 64 * 1024 or chunk_sz > 64 * 1024 * 1024:
-            raise ConfigurationError(f"chunk_size_bytes ({chunk_sz}) out of allowed range [64 KiB, 64 MiB].")
+        if chunk_sz < 64 * 1024 or chunk_sz > 256 * 1024 * 1024:
+            raise ConfigurationError(f"chunk_size_bytes ({chunk_sz}) out of allowed range [64 KiB, 256 MiB].")
+        enc_mode = str(j.get("encryption_mode", "AES-256-GCM")).upper()
+        if enc_mode not in {"AES-256-GCM", "NONE"}:
+            raise ConfigurationError(f"Invalid encryption_mode '{enc_mode}'. Allowed: AES-256-GCM, NONE.")
         job_list.append(
             JobConfig(
                 job_id=str(j["job_id"]).strip(),
@@ -241,6 +245,7 @@ def validate_and_parse_config(
                 stability_window_seconds=float(j.get("stability_window_seconds", 5.0)),
                 chunk_size_bytes=chunk_sz,
                 require_prior_receipt_for_usb=bool(j.get("require_prior_receipt_for_usb", True)),
+                encryption_mode=enc_mode,
             )
         )
 
