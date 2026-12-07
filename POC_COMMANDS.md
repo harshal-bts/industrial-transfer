@@ -12,7 +12,7 @@
 | :--- | :--- |
 | **Laptop 1 (Part A Exporter)** | `192.168.1.123` (or your current Wi-Fi/LAN IP) |
 | **Laptop 2 (Part C Server)** | `192.168.1.153` *(configurable dynamically inside the UI — no hardcoding required)* |
-| **Operator UI Login** | `operator.name` / `DemoTransfer2026!` |
+| **Operator UI Login** | `btsadmin` / `BtsAdmin@26` |
 | **SMB Share Account** | `<LAPTOP2_IP>\ist_transfer` / `SmbPocPass2026!` |
 | **Python Executable (Laptop 1)** | `C:\Users\LENOVO\AppData\Local\Programs\Python\Python314\python.exe` |
 
@@ -118,7 +118,7 @@ net use \\<LAPTOP2_IP>\IndustrialReceipts /user:<LAPTOP2_IP>\ist_transfer SmbPoc
 ```
 
 ### UI Walkthrough (Option 1 — Direct SMB Transfer)
-1. **Sign In (`SCR-01`):** Enter **`operator.name`** / **`DemoTransfer2026!`** and click **`Sign in`**.
+1. **Sign In (`SCR-01`):** Enter **`btsadmin`** / **`BtsAdmin@26`** and click **`Sign in`**.
 2. **Select `.ele` File or Folder (`SCR-02`):**
    - Click **`Browse Files`** (filtered to **`*.ele`** by default) to select one or more `.ele` files (e.g., `demo_1gb_industrial.ele`), **OR** click **`Browse Folder`** to select a folder.
 3. **Verify SMB Server IP (`SCR-02`):**

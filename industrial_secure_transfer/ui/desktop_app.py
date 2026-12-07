@@ -870,7 +870,7 @@ class OperatorUIController:
         """
         vm = self.vm
         scr = override_screen or vm.screen
-        op_name = vm.operator_username or "operator.name"
+        op_name = vm.operator_username or "btsadmin"
         m_id = vm.machine_id or "IND-PC-001"
         t_id = vm.transfer_id or "Pending"
         pct = vm.progress_percent
@@ -1684,7 +1684,7 @@ class IndustrialTransferDesktopApp:
             highlightcolor=COLOR_PRIMARY_BLUE,
             width=24,
         )
-        self._user_entry.insert(0, "operator.name")
+        self._user_entry.insert(0, "btsadmin")
 
         self._pass_entry = tk.Entry(
             self.canvas,

@@ -7,7 +7,7 @@ Launches the Industrial Secure Data Transfer Desktop UI connected to the **REAL*
     isolated quarantine, scanning for malware, committing durably, and publishing Ed25519-signed receipts)
   - Real `AppendOnlyJournal` (hash-chained audit & checkpoint history visible in SCR-19 / SCR-20)
 
-Default demo login: `operator.name` (or `operator`) / `DemoTransfer2026!`
+Default demo login: `btsadmin` (or `operator`) / `BtsAdmin@26`
 """
 
 from __future__ import annotations
@@ -171,10 +171,10 @@ def main() -> int:
         expected_role="PART_C_SERVER",
     )
 
-    pw_hash = hash_password_argon2id("DemoTransfer2026!", time_cost=2, memory_cost_kib=16384)
+    pw_hash = hash_password_argon2id("BtsAdmin@26", time_cost=2, memory_cost_kib=16384)
     auth = LocalAuthenticator(
         {
-            "operator.name": AccountRecord("operator.name", pw_hash, "OPERATOR"),
+            "btsadmin": AccountRecord("btsadmin", pw_hash, "OPERATOR"),
             "operator": AccountRecord("operator", pw_hash, "OPERATOR"),
         },
         min_attempt_interval_seconds=0.0,

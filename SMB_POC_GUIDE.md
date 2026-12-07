@@ -133,7 +133,7 @@ On **Laptop 1**, launch the Part A Exporter desktop application:
     --config-dir ".\poc_bundle\laptop1_part_a_config"
 ```
 
-1. **Sign In (`SCR-01`):** Enter `operator.name` / `DemoTransfer2026!` and click **Sign in**.
+1. **Sign In (`SCR-01`):** Enter `btsadmin` / `BtsAdmin@26` and click **Sign in**.
 2. **Automatic Preflight & Transfer (`SCR-03` -> `SCR-04`, `UI-03`):** Because Laptop 1's config has exactly 1 approved SMB job, valid login automatically runs:
    - Source dataset freeze & companion check (`DAT-01`),
    - Live `Get-SmbConnection` check confirming **SMB 3.1.1 + Encrypted = True** (`NET-01`),
